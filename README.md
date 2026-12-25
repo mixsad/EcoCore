@@ -249,4 +249,4 @@ EcoCore/
 
 ## License
 
-[MIT](LICENSE) © 2026 EcoCore Contributors
+[Apache License 2.0](LICENSE) © 2026 EcoCore Contributors
