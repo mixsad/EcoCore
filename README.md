@@ -1,8 +1,14 @@
-# EcoCore
+# 让你的 Mac 续航再翻一倍 — EcoCore
+
+<p align="right">
+  简体中文 | <a href="README.en.md">English</a>
+</p>
 
 > 为 Apple Silicon Mac 打造的菜单栏续航工具：把用户进程压进能效核，必要时冻结后台并把前台限速到等效单核。**不碰刷新率、不碰屏幕亮度、不碰电源设置。**
 
-**为更长的离电时间而生。** MacBook Pro 的续航在移动工作站里相对偏短，但很多人的日常——浏览网页、写文档、看视频、开会、挂着一堆后台 App——其实并不需要那么长的持续性能。EcoCore 就是为这个场景设计的：不牺牲高刷新率、屏幕亮度和系统原有体验，把可管理的计算压进能效核，极致优化功耗，极致延长实际使用时间。
+**官网与国内直链下载**：[EcoCore 官网](https://37rxhdvp0lmnr3w6j0p.traesite.cn)
+
+**让你的 Mac 续航再翻一倍。** MacBook Pro 的续航在移动工作站里相对偏短，但很多人的日常——浏览网页、写文档、看视频、开会、挂着一堆后台 App——其实并不需要那么长的持续性能。EcoCore 就是为这个场景设计的：不牺牲高刷新率、屏幕亮度和系统原有体验，把可管理的计算压进能效核，极致优化功耗，极致延长实际使用时间。
 
 EcoCore 是一个原生 SwiftUI 菜单栏应用（`LSUIElement`）。它只使用 macOS 公开的用户态调度接口（`setpriority(PRIO_DARWIN_PROCESS, …, PRIO_DARWIN_BG)`）与进程信号，不需要 root、不需要辅助功能权限、不需要内核扩展。
 
