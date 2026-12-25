@@ -219,9 +219,9 @@ EcoCore 的目标：
 
 ## 9. 构建与发布
 
-- `scripts/build_app.sh [debug|release]`：`swift build --product EcoCore` → 从 `Resources/Info.plist` 读取版本 → 组装 `.app`（`Info.plist`、`AppIcon.icns`）→ `codesign --force --deep --sign -` → 校验签名 → `ditto` 生成 `dist/EcoCore-<版本>.zip`。当前版本 **1.1.0 (110)**，产物 `dist/EcoCore-1.1.0.zip`。
+- `scripts/build_app.sh [debug|release]`：`swift build --arch arm64 --arch x86_64` 生成通用二进制 → 从 `Resources/Info.plist` 读取版本 → 组装 `.app`（`Info.plist`、`AppIcon.icns`）→ `codesign --force --deep --sign -` → 校验签名 → 打包 `dist/EcoCore-<版本>/`（`EcoCore.app` + `安装说明.txt`）为 `dist/EcoCore-<版本>.zip`。当前版本 **1.1.0 (110)**，产物 `dist/EcoCore-1.1.0.zip`。
 - `scripts/make-icon.sh`：检测 Xcode 27 的 `ictool` 重渲染 `AppIcon-1024.png`（失败或不存在时保留已提交 PNG）→ 生成 16–1024 全尺寸 iconset → `iconutil -c icns`。
-- `.github/workflows/build.yml`：`macos-14` runner 上 `swift test` → `./scripts/build_app.sh release` → `codesign --verify` / plist 校验 → 上传 `dist/EcoCore-*.zip` artifact。`macos-14` 默认没有 Xcode 27 的 `ictool`，脚本会使用已提交的 `AppIcon-1024.png`。
+- `.github/workflows/build.yml`：`macos-latest` runner 上 `swift test` → `./scripts/build_app.sh release` → `codesign --verify` / plist / 通用架构 / 压缩包布局校验（App + 安装说明）→ 上传 `dist/EcoCore-*.zip` artifact。
 - `.gitignore` 排除 `.build/`、`EcoCore.app/`、`dist/`、`.swiftpm/` 等构建产物；提交源码、`AppIcon.icon`、图标 PNG/ICNS、真机截图与文档。
 - 截图流程：真机启动 App → `screencapture` 截取面板区域（`400×473 pt` 按 2× 裁剪为 `800×946`）→ 存入 `docs/screenshot-*.png`。由于 `ImageRenderer` 无法渲染 macOS 26 的 Liquid Glass 控件，已移除离屏截图工具，所有 `docs/` 截图均为真机运行结果。
 
@@ -230,5 +230,6 @@ EcoCore 的目标：
 - macOS 无公开的硬 CPU 亲和 API，极致单核是「后台冻结 + 前台 1 核 CPU 时间令牌桶」，不是把进程永久固定到某个物理核。
 - `SIGKILL` 无法被捕获，恢复依赖下次启动时的重新接管与关闭；这是用户态方案边界。
 - 音频精确归因依赖 macOS 14.4+ HAL process object list；更老系统回退全局暂缓。
+- 分发签名：当前使用本地 ad-hoc 签名，没有 Apple Developer ID，无法做 Apple 公证；从浏览器下载的 App 会带 quarantine 标记。发布包内 `安装说明.txt` 指引用户在首次打开前执行 `xattr -dr com.apple.quarantine /Applications/EcoCore.app` 移除隔离标记，从而避免“Apple 无法验证”弹窗；要彻底免除此步骤，需要 Developer ID Application 证书 + `notarytool` 公证。
 - 续航数字为轻载场景模型外推（非实测），已明确标注；实际续航会随负载强度、屏幕亮度与电池状态变化。
 - 后续可扩展：按 App 粒度的独立策略编辑器、面板内 60 秒功耗曲线、`SMAppService` 登录项、Developer ID 签名与公证流水线。

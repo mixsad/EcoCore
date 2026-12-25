@@ -24,9 +24,13 @@ jobs:
       - name: Verify signature & bundle layout
         run: |
           codesign --verify --deep --strict EcoCore.app
+          lipo -verify_arch arm64 EcoCore.app/Contents/MacOS/EcoCore
+          lipo -verify_arch x86_64 EcoCore.app/Contents/MacOS/EcoCore
           test -x EcoCore.app/Contents/MacOS/EcoCore
           test -f EcoCore.app/Contents/Resources/AppIcon.icns
           plutil -lint EcoCore.app/Contents/Info.plist
+          unzip -l dist/EcoCore-*.zip | grep -q "EcoCore-.*/EcoCore.app/Contents/MacOS/EcoCore"
+          unzip -l dist/EcoCore-*.zip | grep -q "EcoCore-.*/安装说明.txt"
 
       - name: Upload zip artifact
         uses: actions/upload-artifact@v4

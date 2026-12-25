@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds EcoCore.app (ad-hoc signed) and a distributable zip in dist/.
+# Builds EcoCore.app (ad-hoc signed, universal arm64+x86_64) and a distributable
+# zip in dist/ containing EcoCore-<version>/EcoCore.app and 安装说明.txt.
 #
 # Usage: ./scripts/build_app.sh [debug|release]   (default: release)
 set -euo pipefail
@@ -18,9 +19,12 @@ if [[ ! -f "$ROOT/Resources/AppIcon.icns" ]]; then
   "$ROOT/scripts/make-icon.sh"
 fi
 
-swift build -c "$CONFIG" --product EcoCore
-BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
+# Universal binary (Apple Silicon + Intel) built in a single multi-arch pass.
+swift build -c "$CONFIG" --product EcoCore --arch arm64 --arch x86_64
+BIN_DIR="$(swift build -c "$CONFIG" --arch arm64 --arch x86_64 --show-bin-path)"
 BIN="$BIN_DIR/EcoCore"
+lipo -verify_arch arm64 "$BIN"
+lipo -verify_arch x86_64 "$BIN"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -35,8 +39,15 @@ codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
 mkdir -p "$DIST"
-rm -f "$ZIP"
-ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+STAGE="$DIST/$APP_NAME-$VERSION"
+rm -rf "$STAGE" "$ZIP"
+mkdir -p "$STAGE"
+ditto "$APP" "$STAGE/$APP_NAME.app"
+cp "$ROOT/Resources/安装说明.txt" "$STAGE/安装说明.txt"
+chmod 644 "$STAGE/安装说明.txt"
+chmod +x "$ROOT/scripts/make_zip.py"
+python3 "$ROOT/scripts/make_zip.py" "$STAGE" "$ZIP"
+rm -rf "$STAGE"
 
 echo "app: $APP"
-echo "zip: $ZIP"
+echo "zip: $ZIP (EcoCore-$VERSION/EcoCore.app + 安装说明.txt)"

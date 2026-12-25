@@ -2,7 +2,7 @@
 
 > 为 Apple Silicon Mac 打造的菜单栏续航工具：把用户进程压进能效核，必要时冻结后台并把前台限速到等效单核。**不碰刷新率、不碰屏幕亮度、不碰电源设置。**
 
-**为更长的离电时间而生。** MacBook Pro 的续航在移动工作站里相对偏短，但很多人的日常——浏览网页、写文档、看视频、开会、挂着一堆后台 App——其实并不需要那么长的持续性能。EcoCore 就是为这个场景设计的：不牺牲高刷新率、屏幕亮度和系统原有体验，把可管理的计算压进能效核，极致优化功耗，极致延长实际使用时间，最长可将Mac的使用时间提升至2.5倍。
+**为更长的离电时间而生。** MacBook Pro 的续航在移动工作站里相对偏短，但很多人的日常——浏览网页、写文档、看视频、开会、挂着一堆后台 App——其实并不需要那么长的持续性能。EcoCore 就是为这个场景设计的：不牺牲高刷新率、屏幕亮度和系统原有体验，把可管理的计算压进能效核，极致优化功耗，极致延长实际使用时间。
 
 EcoCore 是一个原生 SwiftUI 菜单栏应用（`LSUIElement`）。它只使用 macOS 公开的用户态调度接口（`setpriority(PRIO_DARWIN_PROCESS, …, PRIO_DARWIN_BG)`）与进程信号，不需要 root、不需要辅助功能权限、不需要内核扩展。
 
@@ -102,22 +102,25 @@ EcoCore 只通过三种系统调用影响其他进程：`setpriority(PRIO_DARWIN
 
 ## 安装与构建
 
-**系统要求**：macOS 14 Sonoma 或更高；Apple Silicon 推荐，Intel Mac 可用（无 E 核时退化为后台 QoS + 极致模式冻结/限速）。Liquid Glass 外观需要 macOS 26 或更高。
+**系统要求**：macOS 14 Sonoma 或更高；通用二进制（Apple Silicon 与 Intel 均可）。Liquid Glass 外观需要 macOS 26 或更高。
 
 ### 直接使用已构建的 App
 
-仓库根目录（或 Release 压缩包）中的 `EcoCore.app` 为 ad-hoc 签名：
+Release 下载的 `EcoCore-<版本>.zip` 解压后是 `EcoCore-<版本>/` 文件夹，里面只有两样东西：
+
+- `EcoCore.app` — 应用本体（ad-hoc 签名，通用二进制）
+- `安装说明.txt` — 首次安装步骤与常见问题
+
+按 `安装说明.txt` 操作即可。核心只有一步：**先把 App 拖进「应用程序」，再移除下载隔离标记，最后打开**，这样不会弹出“Apple 无法验证”：
 
 ```bash
-open EcoCore.app
+# 1. 把 EcoCore.app 拖进 /Applications
+# 2. 在「终端」执行：
+xattr -dr com.apple.quarantine /Applications/EcoCore.app
+open /Applications/EcoCore.app
 ```
 
-若从浏览器下载的 zip 被 Gatekeeper 标记隔离，可执行：
-
-```bash
-xattr -dr com.apple.quarantine EcoCore.app
-open EcoCore.app
-```
+> 为什么需要这一步：EcoCore 目前没有 Apple Developer ID 签名与公证，macOS 会给所有浏览器下载的未公证 App 加上隔离标记。`xattr` 只移除 `EcoCore.app` 本身的下载隔离属性，不修改任何系统设置。如果已经看到提示，也可以到「系统设置 → 隐私与安全性 → 仍要打开」放行；要彻底省去这一步，需要 Developer ID 签名并完成 Apple 公证。
 
 首次启动后菜单栏会出现叶子图标和电量百分比；若菜单栏空间已满，macOS 会把它折叠进 `»` 溢出条，点开溢出条即可看到。
 
@@ -126,7 +129,7 @@ open EcoCore.app
 需要 Xcode 命令行工具（Swift 5.9+；重新渲染 `.icon` 需要 Xcode 27+ 的 Icon Composer）：
 
 ```bash
-make app        # 编译 release、组装 EcoCore.app、ad-hoc 签名、生成 dist/EcoCore-<版本>.zip
+make app        # 编译 release（arm64 + x86_64 通用二进制）、组装 EcoCore.app、生成含 App + 安装说明的 dist/EcoCore-<版本>.zip
 make open       # 构建并打开 App
 make test       # 运行全部测试（40 个用例）
 make icon       # 从 Resources/AppIcon.icon 重渲染图标并生成 AppIcon.icns（无 ictool 时回退到已提交 PNG）
@@ -198,7 +201,7 @@ EcoCore/
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate（退出与信号处理）
 │   └── EcoBench/                  # eco-bench：A/B 交错功耗基准工具
 ├── Tests/EcoCoreKitTests/         # 40 个测试（单元 + 真实系统调用集成测试）
-├── Resources/                     # Info.plist、AppIcon.icon（Icon Composer）、AppIcon.icns、AppIcon-1024.png
+├── Resources/                     # Info.plist、安装说明.txt、AppIcon.icon（Icon Composer）、AppIcon.icns、AppIcon-1024.png
 ├── docs/                          # 真机截图、DESIGN.md、AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh、make-icon.sh
 └── .github/workflows/build.yml    # CI：swift test → 构建 App → 校验签名与布局 → 上传 zip

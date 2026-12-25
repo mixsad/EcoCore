@@ -1,0 +1,35 @@
+EcoCore 安装说明
+================================
+
+系统要求：macOS 14 Sonoma 或更新版本；Apple Silicon 与 Intel Mac 均可（通用二进制）。
+
+■ 安装（先做这一步，再打开 App，不会弹出“Apple 无法验证”）
+
+1. 把 EcoCore.app 拖进「访达」左侧边栏的「应用程序」文件夹。
+2. 打开「终端」：按 Command (⌘) + 空格，输入“终端”并回车。
+3. 复制下面这一行，粘贴到终端窗口后按回车（不需要 sudo，不会要求输入密码）：
+   xattr -dr com.apple.quarantine /Applications/EcoCore.app
+4. 在「应用程序」里双击 EcoCore。启动成功后，菜单栏会出现 EcoCore 图标。
+   之后每次都可以像普通 App 一样直接双击打开，不会再出现验证提示。
+
+■ 如果已经看到“Apple 无法验证 EcoCore”的提示
+
+请先点「完成」（不要点「移到废纸篓」，那会把 App 删除），然后任选一种方式：
+· 打开「系统设置 → 隐私与安全性」，滑到最下面点「仍要打开」，按提示输入开机密码，再点「打开」；
+· 或者打开「终端」，执行：
+  xattr -dr com.apple.quarantine /Applications/EcoCore.app
+  然后重新双击 EcoCore。
+
+■ 为什么需要这一步
+
+EcoCore 是开源软件，当前版本使用本地 ad-hoc 签名，没有 Apple 开发者 ID（Developer ID）签名与公证。
+macOS 会给所有从浏览器下载、未经公证的 App 加上“隔离”标记，首次打开时弹出“Apple 无法验证”。
+安装步骤里的 xattr 命令只移除 EcoCore.app 本身的下载隔离标记，不会改动系统设置。
+全部源代码、构建脚本与发布文件都在 https://github.com/mixsad/EcoCore ，可自行审查或从源码构建。
+
+■ 使用与卸载
+
+· 开机自启：EcoCore 不会自动添加登录项；需要时到「系统设置 → 通用 → 登录项与扩展」手动添加。
+· 退出：点开菜单栏 EcoCore 面板，点右上角电源按钮退出（会先恢复所有被接管/冻结的进程）。
+· 卸载：退出 EcoCore 后，把「应用程序」里的 EcoCore.app 拖进废纸篓即可；不会留下系统级文件。
+  （可选）清理偏好设置：rm -f ~/Library/Preferences/app.ecocore.EcoCore.plist
