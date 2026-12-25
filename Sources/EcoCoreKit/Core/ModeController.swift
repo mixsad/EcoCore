@@ -1,0 +1,714 @@
+import Foundation
+import Darwin
+import CProc
+
+/// Snapshot of what the engine is doing right now. Polled by the UI once per second.
+public struct EngineStatus: Sendable, Equatable {
+    public var mode: EcoMode
+    public var managedProcessCount: Int
+    public var frozenGroupCount: Int
+    public var frozenProcessCount: Int
+    public var isThrottling: Bool
+    public var isAudioPaused: Bool
+    /// True when audio is active but could not be attributed to a process, so the engine
+    /// paused freezing and throttling globally instead of only protecting the audio app.
+    public var isAudioGlobalPause: Bool
+    public var frontmostAppName: String?
+    public var lastUpdated: Date
+    public var lastError: String?
+    /// True when the last restore was verified and every touched process is back at normal priority.
+    public var lastRestoreClean: Bool
+    /// Processes still left at background priority while restoring (should be 0).
+    public var residualProcessCount: Int
+
+    public init(
+        mode: EcoMode = .off,
+        managedProcessCount: Int = 0,
+        frozenGroupCount: Int = 0,
+        frozenProcessCount: Int = 0,
+        isThrottling: Bool = false,
+        isAudioPaused: Bool = false,
+        isAudioGlobalPause: Bool = false,
+        frontmostAppName: String? = nil,
+        lastUpdated: Date = .distantPast,
+        lastError: String? = nil,
+        lastRestoreClean: Bool = true,
+        residualProcessCount: Int = 0
+    ) {
+        self.mode = mode
+        self.managedProcessCount = managedProcessCount
+        self.frozenGroupCount = frozenGroupCount
+        self.frozenProcessCount = frozenProcessCount
+        self.isThrottling = isThrottling
+        self.isAudioPaused = isAudioPaused
+        self.isAudioGlobalPause = isAudioGlobalPause
+        self.frontmostAppName = frontmostAppName
+        self.lastUpdated = lastUpdated
+        self.lastError = lastError
+        self.lastRestoreClean = lastRestoreClean
+        self.residualProcessCount = residualProcessCount
+    }
+}
+
+public protocol ModeControlling: AnyObject {
+    var status: EngineStatus { get }
+    func setMode(_ mode: EcoMode)
+    func refreshNow()
+    func shutdown()
+}
+
+/// Injection seam for tests: every system interaction the engine needs.
+public struct EngineRuntime {
+    public var scan: () -> [ProcessEntry]
+    public var makeGroups: ([ProcessEntry]) -> [AppGroup]
+    public var frontmost: () -> FrontmostApp?
+    public var audioActive: () -> Bool
+    public var setBackground: (pid_t, Bool) -> Bool
+    public var signal: (pid_t, Int32) -> Void
+    public var alive: (pid_t) -> Bool
+    public var cpuTimeNs: (pid_t) -> UInt64?
+    public var monotonicMs: () -> Double
+    /// Current BSD scheduling priority of a process (`ps -o pri`); low values (≤ 4) mean
+    /// `PRIO_DARWIN_BG`. Used to avoid touching processes that were already background and to
+    /// verify that restore really happened. `nil` when unavailable.
+    public var priority: (pid_t) -> Int32?
+    /// PIDs currently producing audio output (macOS 14.4+); empty when attribution is unavailable.
+    public var audioActivePids: () -> Set<pid_t>
+
+    public init(
+        scan: @escaping () -> [ProcessEntry],
+        makeGroups: @escaping ([ProcessEntry]) -> [AppGroup],
+        frontmost: @escaping () -> FrontmostApp?,
+        audioActive: @escaping () -> Bool,
+        setBackground: @escaping (pid_t, Bool) -> Bool,
+        signal: @escaping (pid_t, Int32) -> Void,
+        alive: @escaping (pid_t) -> Bool,
+        cpuTimeNs: @escaping (pid_t) -> UInt64?,
+        monotonicMs: @escaping () -> Double,
+        priority: @escaping (pid_t) -> Int32? = { _ in nil },
+        audioActivePids: @escaping () -> Set<pid_t> = { [] }
+    ) {
+        self.scan = scan
+        self.makeGroups = makeGroups
+        self.frontmost = frontmost
+        self.audioActive = audioActive
+        self.setBackground = setBackground
+        self.signal = signal
+        self.alive = alive
+        self.cpuTimeNs = cpuTimeNs
+        self.monotonicMs = monotonicMs
+        self.priority = priority
+        self.audioActivePids = audioActivePids
+    }
+
+    public static func live() -> EngineRuntime {
+        let scanner = ProcessScanner()
+        FrontmostTracker.shared.start()
+        return EngineRuntime(
+            scan: { scanner.scan() },
+            makeGroups: { scanner.groups(from: $0) },
+            // Lock-protected snapshot updated on the main thread. The engine never blocks on the
+            // main thread, so synchronous off/shutdown can never deadlock against a live tick.
+            frontmost: { FrontmostTracker.shared.snapshot },
+            audioActive: { AudioActivity.isOutputActive() },
+            setBackground: { pid, background in EcoSys.setBackground(pid, background: background) },
+            signal: { pid, signal in _ = kill(pid, signal) },
+            alive: { pid in ec_is_alive(pid) == 1 },
+            cpuTimeNs: { pid in EcoSys.cpuTimeNs(pid) },
+            monotonicMs: { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0 },
+            priority: { pid in EcoSys.priority(pid) },
+            audioActivePids: { AudioActivity.activeOutputPIDs() }
+        )
+    }
+}
+
+enum EcoSys {
+    /// `pbi_priority` ≤ 4 means the process is running at `PRIO_DARWIN_BG` priority.
+    static let backgroundPriorityCeiling: Int32 = 4
+
+    static func setBackground(_ pid: pid_t, background: Bool) -> Bool {
+        let who = id_t(UInt32(bitPattern: pid))
+        return setpriority(PRIO_DARWIN_PROCESS, who, background ? PRIO_DARWIN_BG : 0) == 0
+    }
+
+    static func priority(_ pid: pid_t) -> Int32? {
+        var value: Int32 = 0
+        return ec_pid_priority(pid, &value) == 0 ? value : nil
+    }
+
+    static func cpuTimeNs(_ pid: pid_t) -> UInt64? {
+        var total: UInt64 = 0
+        return ec_task_cpu_time(pid, &total) == 0 ? total : nil
+    }
+}
+
+/// Drives the efficiency-core band clamp, background freezing and the single-core foreground
+/// throttle. All mutable state lives on a private serial queue.
+public final class ModeController: ModeControlling {
+    private let runtime: EngineRuntime
+    private let config: EcoConfig
+    private let tickInterval: TimeInterval
+    public let strategy: StrategyProfile
+    private let queue = DispatchQueue(label: "app.ecocore.engine", qos: .utility)
+    private let queueKey = DispatchSpecificKey<Bool>()
+    private let statusLock = NSLock()
+    private var _status = EngineStatus()
+    private let selfPID: pid_t = getpid()
+    private let myUID: uid_t = getuid()
+
+    public var status: EngineStatus {
+        statusLock.lock()
+        defer { statusLock.unlock() }
+        return _status
+    }
+
+    private var timer: DispatchSourceTimer?
+    private var currentMode: EcoMode = .off
+    private var tickIndex = 0
+
+    /// Processes we demoted with PRIO_DARWIN_BG; restored when leaving a mode or quitting.
+    private var clampedPids = Set<pid_t>()
+    /// Processes that were already running at background priority before we first saw them.
+    /// They are never touched, so restoring can never promote them above their original state.
+    private var originalBackgroundPids = Set<pid_t>()
+    /// Pids whose priority still needs to be verified after a restore. While non-empty the
+    /// engine keeps a lightweight verification timer running and retries until clean.
+    private var pendingRestoreCheck = Set<pid_t>()
+    /// Background app groups paused in extreme mode.
+    private struct FrozenGroup {
+        var pids: [pid_t]
+        var runningPulse: Bool
+    }
+    private var frozenGroups: [String: FrozenGroup] = [:]
+    /// Foreground pids suspended by the one-core throttle.
+    private var throttleStoppedPids = Set<pid_t>()
+    private var throttleModel: CoreThrottleModel
+    private var lastCPUTime: [pid_t: UInt64] = [:]
+    private var lastTickMs: Double?
+    private var lastForegroundGroupID: String?
+    private var lastFrontmost: FrontmostApp?
+    private var cachedEntries: [ProcessEntry] = []
+    private var cachedGroups: [AppGroup] = []
+    private var audioActive = false
+
+    public init(
+        runtime: EngineRuntime = .live(),
+        config: EcoConfig = .load(),
+        tickInterval: TimeInterval = 0.1,
+        strategy: StrategyProfile? = nil
+    ) {
+        self.runtime = runtime
+        self.config = config
+        self.tickInterval = max(0.01, tickInterval)
+        let resolved = strategy ?? HardwareProfile.current().strategy
+        self.strategy = resolved
+        self.throttleModel = CoreThrottleModel(
+            cores: resolved.foregroundBudgetCores,
+            maxDebtMs: resolved.maxDebtMs
+        )
+        queue.setSpecific(key: queueKey, value: true)
+    }
+
+    deinit {
+        timer?.cancel()
+        _ = restoreEverythingLocked()
+    }
+
+    // MARK: - ModeControlling
+
+    /// Switching to `.off` is synchronous: by the time this call returns, frozen processes have
+    /// been resumed, throttled processes released and background priorities cleared.
+    public func setMode(_ mode: EcoMode) {
+        if mode == .off {
+            if DispatchQueue.getSpecific(key: queueKey) != nil {
+                transitionLocked(to: .off)
+            } else {
+                queue.sync { [self] in transitionLocked(to: .off) }
+            }
+        } else {
+            queue.async { [weak self] in
+                self?.transitionLocked(to: mode)
+            }
+        }
+    }
+
+    public func refreshNow() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.currentMode == .off {
+                self.serviceRestoreLocked()
+                return
+            }
+            self.tickLocked()
+        }
+    }
+
+    public func shutdown() {
+        let block = { [self] in
+            stopTimerLocked()
+            _ = restoreEverythingLocked()
+            // Immediate setpriority is synchronous; a couple of short retries make sure nothing
+            // is left behind even if a process was mid-exit during the first pass.
+            var attempts = 0
+            while !pendingRestoreCheck.isEmpty && attempts < 3 {
+                usleep(10_000)
+                _ = verifyRestoreLocked()
+                attempts += 1
+            }
+            currentMode = .off
+            publishOffStatusLocked()
+        }
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            block()
+        } else {
+            queue.sync(execute: block)
+        }
+    }
+
+    // MARK: - State transitions
+
+    private func transitionLocked(to mode: EcoMode) {
+        guard mode != currentMode else {
+            if mode == .off { serviceRestoreLocked() }
+            return
+        }
+        _ = restoreEverythingLocked()
+        currentMode = mode
+        tickIndex = 0
+        audioActive = false
+        cachedEntries = []
+        cachedGroups = []
+        lastFrontmost = nil
+        lastForegroundGroupID = nil
+        lastTickMs = nil
+        throttleModel.reset()
+
+        if mode == .off {
+            if pendingRestoreCheck.isEmpty {
+                stopTimerLocked()
+            } else {
+                // Keep a slow timer alive until every touched process is verified restored.
+                startTimerLocked()
+            }
+            publishOffStatusLocked()
+        } else {
+            startTimerLocked()
+            tickLocked()
+        }
+    }
+
+    private func startTimerLocked() {
+        stopTimerLocked()
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        source.schedule(
+            deadline: .now() + tickInterval,
+            repeating: tickInterval,
+            leeway: .milliseconds(5)
+        )
+        source.setEventHandler { [weak self] in
+            self?.tickLocked()
+        }
+        source.resume()
+        timer = source
+    }
+
+    private func stopTimerLocked() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    private func setStatusLocked(_ status: EngineStatus) {
+        statusLock.lock()
+        _status = status
+        statusLock.unlock()
+    }
+
+    private func publishOffStatusLocked() {
+        setStatusLocked(EngineStatus(
+            mode: .off,
+            managedProcessCount: 0,
+            frozenGroupCount: 0,
+            frozenProcessCount: 0,
+            isThrottling: false,
+            isAudioPaused: false,
+            frontmostAppName: nil,
+            lastUpdated: Date(),
+            lastError: nil,
+            lastRestoreClean: pendingRestoreCheck.isEmpty,
+            residualProcessCount: pendingRestoreCheck.count
+        ))
+    }
+
+    /// Runs verification/retry in off state and stops the timer once everything is clean.
+    private func serviceRestoreLocked() {
+        _ = verifyRestoreLocked()
+        if currentMode == .off {
+            if pendingRestoreCheck.isEmpty { stopTimerLocked() }
+            publishOffStatusLocked()
+        }
+    }
+
+    // MARK: - Tick
+
+    private func tickLocked() {
+        if currentMode == .off {
+            serviceRestoreLocked()
+            return
+        }
+        if !pendingRestoreCheck.isEmpty {
+            _ = verifyRestoreLocked()
+        }
+        tickIndex += 1
+
+        let scanEvery = max(1, Int((strategy.scanInterval / tickInterval).rounded()))
+        if tickIndex == 1 || tickIndex % scanEvery == 1 || cachedEntries.isEmpty {
+            var entries = runtime.scan()
+            entries.removeAll { $0.uid != myUID }
+            cachedEntries = entries
+            cachedGroups = runtime.makeGroups(entries.filter { !$0.isProtected })
+            pruneDeadLocked()
+        }
+
+        switch currentMode {
+        case .off:
+            break
+        case .efficiency:
+            applyEfficiencyLocked()
+        case .extreme:
+            applyExtremeLocked()
+        }
+    }
+
+    private func pruneDeadLocked() {
+        clampedPids = clampedPids.filter { runtime.alive($0) }
+        originalBackgroundPids = originalBackgroundPids.filter { runtime.alive($0) }
+        for id in Array(frozenGroups.keys) {
+            guard let frozen = frozenGroups[id] else { continue }
+            let alivePids = frozen.pids.filter { runtime.alive($0) }
+            if alivePids.isEmpty {
+                frozenGroups.removeValue(forKey: id)
+            } else if alivePids.count != frozen.pids.count {
+                frozenGroups[id] = FrozenGroup(pids: alivePids, runningPulse: frozen.runningPulse)
+            }
+        }
+        throttleStoppedPids = throttleStoppedPids.filter { runtime.alive($0) }
+        let alivePids = Set(cachedEntries.map(\.pid))
+        lastCPUTime = lastCPUTime.filter { alivePids.contains($0.key) }
+    }
+
+    private var neverDemote: Set<String> {
+        Set(config.neverDemoteBundleIDs)
+    }
+
+    private func manageableEntriesLocked() -> [ProcessEntry] {
+        let excluded = neverDemote
+        return cachedEntries.filter { entry in
+            if entry.isProtected { return false }
+            if let id = entry.bundleIdentifier, excluded.contains(id) { return false }
+            return true
+        }
+    }
+
+    private func publishStatusLocked(
+        frontmostName: String?,
+        isThrottling: Bool,
+        audioPaused: Bool,
+        audioGlobalPause: Bool = false
+    ) {
+        var frozenPidCount = 0
+        for frozen in frozenGroups.values { frozenPidCount += frozen.pids.count }
+        setStatusLocked(EngineStatus(
+            mode: currentMode,
+            managedProcessCount: clampedPids.count,
+            frozenGroupCount: frozenGroups.count,
+            frozenProcessCount: frozenPidCount,
+            isThrottling: isThrottling,
+            isAudioPaused: audioPaused,
+            isAudioGlobalPause: audioGlobalPause,
+            frontmostAppName: frontmostName,
+            lastUpdated: Date(),
+            lastError: nil,
+            lastRestoreClean: pendingRestoreCheck.isEmpty,
+            residualProcessCount: pendingRestoreCheck.count
+        ))
+    }
+
+    /// Demotes every manageable process that is not already background and not already clamped.
+    private func clampAllManageableLocked() {
+        for entry in manageableEntriesLocked() {
+            let pid = entry.pid
+            if clampedPids.contains(pid) || originalBackgroundPids.contains(pid) { continue }
+            if let current = runtime.priority(pid), current <= EcoSys.backgroundPriorityCeiling {
+                // Already at background priority before EcoCore touched it — leave it alone so
+                // restore never promotes it above its original scheduling state.
+                originalBackgroundPids.insert(pid)
+                continue
+            }
+            if runtime.setBackground(pid, true) {
+                clampedPids.insert(pid)
+            }
+        }
+    }
+
+    // MARK: - Mode 1: efficiency cores only
+
+    private func applyEfficiencyLocked() {
+        clampAllManageableLocked()
+        publishStatusLocked(frontmostName: nil, isThrottling: false, audioPaused: false)
+    }
+
+    // MARK: - Mode 2: extreme (freeze background + throttle foreground to one core)
+
+    private func applyExtremeLocked() {
+        // 1. Everything manageable runs on the efficiency cluster.
+        clampAllManageableLocked()
+
+        // 2. Resolve the frontmost app first. While our own panel is frontmost, keep the previous app.
+        var front = runtime.frontmost()
+        if let candidate = front, candidate.pid == selfPID, let previous = lastFrontmost {
+            front = previous
+        }
+        if let front { lastFrontmost = front }
+        let frontGroup = resolveFrontGroupLocked(front)
+
+        // 3. Audio handling.
+        //    Precise mode (macOS 14.4+ HAL process objects): only the app(s) actually producing
+        //    audio are protected from freezing, and only an audio-producing / call foreground is
+        //    exempt from the one-core throttle. Everything else keeps saving power.
+        //    Fallback (no attribution): pause freezing and throttling entirely while audio plays.
+        let audio = runtime.audioActive()
+        let audioPids = audio ? runtime.audioActivePids() : []
+        let preciseAudio = audio && !audioPids.isEmpty
+        audioActive = audio
+
+        if audio && !preciseAudio {
+            releaseAllFrozenLocked()
+            releaseThrottleStopsLocked()
+            resetThrottleStateLocked()
+            lastForegroundGroupID = nil
+            publishStatusLocked(
+                frontmostName: lastFrontmost?.name,
+                isThrottling: false,
+                audioPaused: true,
+                audioGlobalPause: true
+            )
+            return
+        }
+
+        // 4. Unfreeze the frontmost group immediately.
+        if let frontGroup, let frozen = frozenGroups.removeValue(forKey: frontGroup.id) {
+            for pid in frozen.pids { runtime.signal(pid, SIGCONT) }
+            throttleStoppedPids.subtract(frozen.pids)
+        }
+
+        // 5. Foreground changed → drop throttle debt and release throttle stops.
+        if frontGroup?.id != lastForegroundGroupID {
+            releaseThrottleStopsLocked()
+            resetThrottleStateLocked()
+            lastForegroundGroupID = frontGroup?.id
+        }
+
+        // 6. Freeze background app groups with a heartbeat pulse so they can still activate.
+        let pulseEvery = max(1, Int((strategy.heartbeatPeriod / tickInterval).rounded()))
+        let pulseTicks = max(1, Int((strategy.heartbeatPulse / tickInterval).rounded()))
+        let pulsing = tickIndex % pulseEvery < pulseTicks
+        let whitelist = Set(config.freezeWhitelistBundleIDs)
+
+        func isAudioProducer(_ group: AppGroup) -> Bool {
+            preciseAudio && !audioPids.isDisjoint(with: group.pids)
+        }
+
+        for group in cachedGroups where group.isApplication {
+            if let frontGroup, group.id == frontGroup.id { continue }
+            if isExemptFromFreeze(group, whitelist: whitelist) { continue }
+            if isAudioProducer(group) { continue }
+
+            if var frozen = frozenGroups[group.id] {
+                let newPids = group.pids.filter { !frozen.pids.contains($0) }
+                if !newPids.isEmpty {
+                    for pid in newPids { runtime.signal(pid, frozen.runningPulse ? SIGCONT : SIGSTOP) }
+                    frozen.pids.append(contentsOf: newPids)
+                    frozenGroups[group.id] = frozen
+                }
+                if pulsing && !frozen.runningPulse {
+                    for pid in frozen.pids { runtime.signal(pid, SIGCONT) }
+                    frozen.runningPulse = true
+                    frozenGroups[group.id] = frozen
+                } else if !pulsing && frozen.runningPulse {
+                    for pid in frozen.pids { runtime.signal(pid, SIGSTOP) }
+                    frozen.runningPulse = false
+                    frozenGroups[group.id] = frozen
+                }
+            } else {
+                for pid in group.pids { runtime.signal(pid, SIGSTOP) }
+                frozenGroups[group.id] = FrozenGroup(pids: group.pids, runningPulse: false)
+            }
+        }
+
+        // 7. Release groups that disappeared, became exempt, became frontmost, or started audio.
+        for id in Array(frozenGroups.keys) {
+            let group = cachedGroups.first { $0.id == id }
+            let isFront = frontGroup?.id == id
+            let isExempt = group.map { isExemptFromFreeze($0, whitelist: whitelist) || isAudioProducer($0) } ?? true
+            if group == nil || isFront || isExempt {
+                if let frozen = frozenGroups.removeValue(forKey: id) {
+                    for pid in frozen.pids { runtime.signal(pid, SIGCONT) }
+                }
+            }
+        }
+
+        // 8. Throttle the frontmost group to one CPU core's worth of CPU time.
+        //    Audio-producing foreground apps and call apps are never throttled.
+        let nowMs = runtime.monotonicMs()
+        let elapsedMs = lastTickMs.map { max(0, nowMs - $0) } ?? 0
+        lastTickMs = nowMs
+        var isThrottling = false
+        let frontProducesAudio = preciseAudio && frontGroup.map { isAudioProducer($0) } ?? false
+        let frontIsCallApp: Bool = {
+            guard let id = frontGroup?.bundleIdentifier else { return false }
+            return Exemptions.isCallApp(bundleIdentifier: id)
+        }()
+        let frontProtected = frontProducesAudio || frontIsCallApp
+
+        if frontProtected {
+            lastCPUTime = [:]
+            releaseThrottleStopsLocked()
+            throttleModel.reset()
+        } else if let frontGroup {
+            var currentTimes: [pid_t: UInt64] = [:]
+            var deltaNs: UInt64 = 0
+            for pid in frontGroup.pids {
+                if let time = runtime.cpuTimeNs(pid) {
+                    currentTimes[pid] = time
+                    if let old = lastCPUTime[pid], time >= old {
+                        deltaNs += time - old
+                    }
+                }
+            }
+            lastCPUTime = currentTimes
+
+            if elapsedMs > 0 {
+                let shouldStop = throttleModel.tick(
+                    cpuDeltaMs: Double(deltaNs) / 1_000_000.0,
+                    elapsedMs: elapsedMs
+                )
+                if shouldStop {
+                    isThrottling = true
+                    for pid in frontGroup.pids where !throttleStoppedPids.contains(pid) {
+                        runtime.signal(pid, SIGSTOP)
+                        throttleStoppedPids.insert(pid)
+                    }
+                } else {
+                    releaseThrottleStopsLocked()
+                }
+            } else if !throttleStoppedPids.isEmpty {
+                isThrottling = true
+            }
+        } else {
+            lastCPUTime = [:]
+            releaseThrottleStopsLocked()
+            throttleModel.reset()
+        }
+
+        publishStatusLocked(
+            frontmostName: front?.name,
+            isThrottling: isThrottling,
+            audioPaused: frontProtected,
+            audioGlobalPause: false
+        )
+    }
+
+    private func resolveFrontGroupLocked(_ front: FrontmostApp?) -> AppGroup? {
+        guard let front else { return nil }
+        if let bundlePath = front.bundlePath,
+           let match = cachedGroups.first(where: { $0.bundlePath == bundlePath }) {
+            return match
+        }
+        return cachedGroups.first { $0.pids.contains(front.pid) }
+    }
+
+    private func isExemptFromFreeze(_ group: AppGroup, whitelist: Set<String>) -> Bool {
+        if let id = group.bundleIdentifier, whitelist.contains(id) { return true }
+        if Exemptions.isTerminal(bundleIdentifier: group.bundleIdentifier, displayName: group.displayName) {
+            return true
+        }
+        if Exemptions.isCallApp(bundleIdentifier: group.bundleIdentifier) { return true }
+        return false
+    }
+
+    private func releaseThrottleStopsLocked() {
+        for pid in throttleStoppedPids { runtime.signal(pid, SIGCONT) }
+        throttleStoppedPids.removeAll()
+    }
+
+    private func releaseAllFrozenLocked() {
+        for frozen in frozenGroups.values {
+            for pid in frozen.pids { runtime.signal(pid, SIGCONT) }
+        }
+        frozenGroups.removeAll()
+    }
+
+    private func resetThrottleStateLocked() {
+        throttleModel = CoreThrottleModel(
+            cores: strategy.foregroundBudgetCores,
+            maxDebtMs: strategy.maxDebtMs
+        )
+        lastCPUTime = [:]
+        lastTickMs = runtime.monotonicMs()
+    }
+
+    /// Signals everything awake, clears priorities, and returns with `pendingRestoreCheck`
+    /// populated for verification. Never touches processes that were already background.
+    @discardableResult
+    private func restoreEverythingLocked() -> Int {
+        var touched = clampedPids
+        for frozen in frozenGroups.values { touched.formUnion(frozen.pids) }
+        touched.formUnion(throttleStoppedPids)
+        touched.formUnion(pendingRestoreCheck)
+
+        releaseAllFrozenLocked()
+        releaseThrottleStopsLocked()
+        for pid in clampedPids {
+            _ = runtime.setBackground(pid, false)
+        }
+        clampedPids.removeAll()
+
+        var watch = Set<pid_t>()
+        for pid in touched where !originalBackgroundPids.contains(pid) {
+            if runtime.alive(pid) { watch.insert(pid) }
+        }
+        originalBackgroundPids.removeAll()
+        pendingRestoreCheck = watch
+
+        resetThrottleStateLocked()
+        lastForegroundGroupID = nil
+        lastTickMs = nil
+        return verifyRestoreLocked()
+    }
+
+    /// Verifies every pending pid is above background priority. If one is still background
+    /// (for example because setpriority raced with a fork/exec), retries and keeps it pending.
+    @discardableResult
+    private func verifyRestoreLocked() -> Int {
+        guard !pendingRestoreCheck.isEmpty else { return 0 }
+        for pid in Array(pendingRestoreCheck) {
+            if !runtime.alive(pid) {
+                pendingRestoreCheck.remove(pid)
+                continue
+            }
+            guard let current = runtime.priority(pid) else {
+                // Priority readback unavailable (e.g. test doubles) — cannot verify further.
+                pendingRestoreCheck.remove(pid)
+                continue
+            }
+            if current <= EcoSys.backgroundPriorityCeiling {
+                _ = runtime.setBackground(pid, false)
+                if let after = runtime.priority(pid), after <= EcoSys.backgroundPriorityCeiling {
+                    continue
+                }
+            }
+            pendingRestoreCheck.remove(pid)
+        }
+        return pendingRestoreCheck.count
+    }
+}

@@ -1,0 +1,36 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: swift --version
+
+      - name: Unit tests
+        run: swift test
+
+      - name: Build app bundle
+        run: ./scripts/build_app.sh release
+
+      - name: Verify signature & bundle layout
+        run: |
+          codesign --verify --deep --strict EcoCore.app
+          test -x EcoCore.app/Contents/MacOS/EcoCore
+          test -f EcoCore.app/Contents/Resources/AppIcon.icns
+          plutil -lint EcoCore.app/Contents/Info.plist
+
+      - name: Upload zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EcoCore-macOS
+          path: dist/EcoCore-*.zip
+          if-no-files-found: error

@@ -1,0 +1,22 @@
+{
+  "fill" : {
+    "automatic-gradient" : "extended-srgb:0.07000,0.63000,0.46000,1.00000"
+  },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "image-name" : "leaf.svg",
+          "name" : "Leaf"
+        }
+      ],
+      "name" : "Foreground"
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [
+      "watchOS"
+    ],
+    "squares" : "shared"
+  }
+}
