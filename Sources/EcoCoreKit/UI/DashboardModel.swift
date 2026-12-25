@@ -6,6 +6,7 @@ import Combine
 @MainActor
 public final class DashboardModel: ObservableObject {
     @Published public private(set) var mode: EcoMode = .off
+    @Published public private(set) var batteryPercentage: Double = 0
     @Published public private(set) var metrics: SystemMetrics
     @Published public private(set) var status = EngineStatus()
     @Published public private(set) var powerHistory: [Double] = []
@@ -23,6 +24,7 @@ public final class DashboardModel: ObservableObject {
     /// Increments on every user-initiated switch so late status reads from an older switch
     /// can never overwrite a newer selection (e.g. rapid efficiency → extreme → off clicks).
     private var switchGeneration: UInt64 = 0
+    private var lastBatteryRefresh = Date()
 
     public init() {
         FrontmostTracker.shared.start()
@@ -33,6 +35,7 @@ public final class DashboardModel: ObservableObject {
         self.controller = controller
         let first = sampler.sample()
         self.metrics = first
+        self.batteryPercentage = first.battery.percentage
         seedHistories(with: first)
         self.status = controller.status
 
@@ -127,22 +130,66 @@ public final class DashboardModel: ObservableObject {
 
     private func tick() {
         guard let sampler else { return }
-        FrontmostTracker.shared.refresh()
-        status = controller?.status ?? status
-        sampleQueue.async { [weak self] in
-            let sample = sampler.sample()
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.apply(sample)
-                if let controller = self.controller {
-                    self.status = controller.status
+        let now = Date()
+        let panelVisible = isPanelOnScreen()
+
+        if panelVisible {
+            // Panel open: refresh everything at 1 Hz for the dashboard.
+            lastBatteryRefresh = now
+            FrontmostTracker.shared.refresh()
+            status = controller?.status ?? status
+            sampleQueue.async { [weak self] in
+                let sample = sampler.sample()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.apply(sample)
+                    if let controller = self.controller {
+                        self.status = controller.status
+                    }
+                }
+            }
+        } else {
+            // Panel hidden: never publish metrics/status here. Publishing them forces SwiftUI
+            // to re-render the hidden MenuBarExtra glass panel every second, which cost ~30% CPU
+            // on M1 Pro even in "off" mode. The menu bar only needs a cheap battery-only refresh.
+            guard now.timeIntervalSince(lastBatteryRefresh) >= 30 else { return }
+            lastBatteryRefresh = now
+            sampleQueue.async { [weak self] in
+                let battery = BatteryReader.read()
+                DispatchQueue.main.async {
+                    guard let self, let battery else { return }
+                    let pct = battery.percentage
+                    if self.batteryPercentage != pct {
+                        self.batteryPercentage = pct
+                    }
                 }
             }
         }
     }
 
+    /// True only while the MenuBarExtra window (400×473 pt) is actually on a screen. macOS keeps
+    /// the hidden panel window alive off-screen (negative / far-away coordinates), so `isVisible`
+    /// alone is not enough.
+    private func isPanelOnScreen() -> Bool {
+        // `NSApp` is nil while SwiftUI constructs the App (start() runs in EcoCoreApp.init).
+        guard let app = NSApp else { return false }
+        let visibleFrames = NSScreen.screens.map(\.visibleFrame)
+        guard !visibleFrames.isEmpty else { return false }
+        return app.windows.contains { window in
+            guard window.isVisible else { return false }
+            let frame = window.frame
+            guard frame.width >= 300, frame.width <= 600,
+                  frame.height >= 300, frame.height <= 700 else { return false }
+            return visibleFrames.contains { $0.intersects(frame) }
+        }
+    }
+
     private func apply(_ sample: SystemMetrics) {
         metrics = sample
+        let pct = sample.battery.percentage
+        if batteryPercentage != pct {
+            batteryPercentage = pct
+        }
         let power = sample.battery.powerWatts ?? 0
         let usedFraction = sample.memory.totalBytes > 0
             ? Double(sample.memory.usedBytes) / Double(sample.memory.totalBytes)

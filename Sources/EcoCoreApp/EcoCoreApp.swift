@@ -20,7 +20,7 @@ struct EcoCoreApp: App {
                 NSApp.terminate(nil)
             }
         } label: {
-            MenuBarLabel(mode: model.mode, percentage: model.metrics.battery.percentage)
+            MenuBarLabel(mode: model.mode, percentage: model.batteryPercentage)
         }
         .menuBarExtraStyle(.window)
     }
