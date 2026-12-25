@@ -172,9 +172,16 @@ final class LiveRestoreTests: XCTestCase {
             }
         }
 
-        // Sanity: everything starts at normal priority and running.
+        // Sanity: everything starts at a normal (non-background) priority and running.
+        // The exact baseline value depends on the caller's QoS (31 in a local terminal,
+        // 20 under a plain CI runner), so record it per pid and assert restore to it.
+        let baseline = Dictionary(uniqueKeysWithValues: allPids.map { ($0, priority($0)) })
         for pid in allPids {
-            XCTAssertEqual(priority(pid), 31, "pid \(pid) should start at normal priority")
+            let start = baseline[pid] ?? nil
+            XCTAssertNotNil(start, "pid \(pid) should report a priority")
+            if let start {
+                XCTAssertGreaterThan(start, EcoSys.backgroundPriorityCeiling, "pid \(pid) should start above background priority")
+            }
             XCTAssertFalse(isStopped(pid))
         }
 
@@ -202,7 +209,7 @@ final class LiveRestoreTests: XCTestCase {
         XCTAssertTrue(controller.status.lastRestoreClean)
         XCTAssertEqual(controller.status.residualProcessCount, 0)
         for pid in allPids {
-            XCTAssertEqual(priority(pid), 31, "pid \(pid) must be back at normal priority right after off")
+            XCTAssertEqual(priority(pid), baseline[pid] ?? nil, "pid \(pid) must be back at its normal priority right after off")
         }
         XCTAssertTrue(waitUntil(0.5) { allPids.allSatisfy { !isStopped($0) } }, "no worker may stay SIGSTOPped after off")
         for pid in frontPids where signals.signals(for: pid).contains(SIGSTOP) {
@@ -219,7 +226,7 @@ final class LiveRestoreTests: XCTestCase {
         XCTAssertEqual(controller.status.mode, .off)
         XCTAssertTrue(controller.status.lastRestoreClean)
         for pid in allPids {
-            XCTAssertEqual(priority(pid), 31, "shutdown must restore pid \(pid)")
+            XCTAssertEqual(priority(pid), baseline[pid] ?? nil, "shutdown must restore pid \(pid)")
         }
         XCTAssertTrue(waitUntil(0.5) { allPids.allSatisfy { !isStopped($0) } }, "shutdown must resume every stopped worker")
         for pid in frontPids {
