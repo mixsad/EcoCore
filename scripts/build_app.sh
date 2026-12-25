@@ -23,8 +23,11 @@ fi
 swift build -c "$CONFIG" --product EcoCore --arch arm64 --arch x86_64
 BIN_DIR="$(swift build -c "$CONFIG" --arch arm64 --arch x86_64 --show-bin-path)"
 BIN="$BIN_DIR/EcoCore"
-lipo -verify_arch arm64 "$BIN"
-lipo -verify_arch x86_64 "$BIN"
+ARCHS="$(lipo -archs "$BIN")"
+[[ " $ARCHS " == *" arm64 "* && " $ARCHS " == *" x86_64 "* ]] || {
+  echo "error: universal binary missing an architecture (got: $ARCHS)" >&2
+  exit 1
+}
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
