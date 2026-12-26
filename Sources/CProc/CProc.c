@@ -95,6 +95,17 @@ int ec_pid_priority(pid_t pid, int32_t *priority) {
     int n = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info));
     if (n != (int)sizeof(info)) return -1;
     *priority = info.pti_priority;
+    // A child forked (without exec) by a background process keeps a stale pti_priority of 31
+    // while its threads already run at 4, so trust the inherited policy flags as well.
+    // Values from xnu bsd/sys/proc_info.h; not exposed in the public SDK.
+    const uint32_t flag_darwinbg = 0x8000, flag_ext_darwinbg = 0x10000;
+    struct proc_bsdinfo bsd;
+    memset(&bsd, 0, sizeof(bsd));
+    if (*priority > 4 &&
+        proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) == (int)sizeof(bsd) &&
+        (bsd.pbi_flags & (flag_darwinbg | flag_ext_darwinbg))) {
+        *priority = 4;
+    }
     return 0;
 }
 

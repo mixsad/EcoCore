@@ -176,6 +176,20 @@ final class CrashRestoreTests: XCTestCase {
         engine.setMode(.off)
         XCTAssertNil(engine.status.lastError)
     }
+
+    func testChildBornWhileEcoCoreWasDeadIsRecovered() throws {
+        let tree = try ChildTree()
+        defer { tree.killAll() }
+        let baseline = EcoSys.priority(tree.pid)
+        crash(tree, in: .efficiency)
+        let child = try tree.spawnSleep()
+        XCTAssertEqual(EcoSys.priority(child), 4)
+
+        let second = controller(tree.runtime(recordURL: recordURL))
+        defer { second.shutdown() }
+        XCTAssertEqual(EcoSys.priority(tree.pid), baseline)
+        XCTAssertEqual(EcoSys.priority(child), baseline)
+    }
 }
 
 final class Counter: @unchecked Sendable {

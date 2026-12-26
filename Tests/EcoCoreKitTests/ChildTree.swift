@@ -101,6 +101,7 @@ final class ChildTree {
             monotonicMs: { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0 },
             priority: { EcoSys.priority($0) },
             startTime: { EcoSys.startTime($0) },
+            parent: { EcoSys.parent($0) },
             recordURL: recordURL
         )
     }
