@@ -83,11 +83,11 @@ At launch, `CoreTopology` (`hw.perflevel0/1` + `cluster-type` in `IODeviceTree:/
 
 EcoCore affects other processes through only three system calls: `setpriority(PRIO_DARWIN_PROCESS, …)`, `kill(SIGSTOP/SIGCONT)` and reading `task_info` CPU time. **No LaunchAgent, daemon or kernel extension is installed; power plans, refresh rate and brightness are never modified; nothing is injected.**
 
-- **Original state is recorded**: if a process is already at background priority (`pri ≤ 4`, e.g. started by the user with `taskpolicy -b`), EcoCore leaves it alone and never mistakenly promotes it back to normal priority on restore.
+- **Original state is recorded**: if a process is already at background priority (`pri ≤ 4`, e.g. started by the user with `taskpolicy -b`), EcoCore leaves it alone and never mistakenly promotes it back to normal priority on restore. Children forked by a demoted process inherit its background state; EcoCore identifies them by parentage and start time and restores them too, rescanning before and after the restore, and for about a second after switching off (synchronously when quitting), to cover children born between two scans and processes that fork or exec at the very moment of the restore.
 - **Synchronous off**: `ModeController.setMode(.off)` is synchronous — before it returns, it has sent `SIGCONT` to every frozen/throttled process and called `setpriority(…, 0)` on every demoted pid.
-- **Restore verification and retry**: after switching off, `PROC_PIDTASKINFO.pti_priority` is read back for every pid. If a process is still at background priority because of a fork/exec race, a lightweight timer keeps retrying until it is clean, and the status line shows `已恢复系统默认调度 · 0 残留进程`.
+- **Restore verification and retry**: after switching off, the priority of every pid is read back. If a process is still at background priority, a lightweight timer retries a limited number of times (20 at most). When everything is restored the status line shows `已恢复系统默认调度 · 0 残留进程`; a process that could not be restored stays in the residual count and is never reported as 0.
 - **Multiple exit paths**: the power button in the panel, `⌘Q` / `NSApp.terminate`, `SIGTERM`, `SIGINT` and `deinit` all call the same restore entry point; a normal exit writes `ecocore.mode` back to `off`.
-- **Extreme case**: if the app is `SIGKILL`ed or force-quit, the restore hook cannot run — that is the physical limit of a user-space tool. Previously demoted processes stay at background priority until they exit; reopen EcoCore and switch it off once to restore everything still alive. EcoCore also re-applies the last saved mode on launch. See the restore audit in [`docs/AUDIT-REPORT.md`](docs/AUDIT-REPORT.md).
+- **Extreme case**: if the app is `SIGKILL`ed or force-quit, the restore hook cannot run, so demoted or frozen processes stay that way for the time being. EcoCore therefore writes the pid and start time of every process to `~/Library/Application Support/EcoCore/restore-record.json` **before** demoting or stopping it (if that write fails, the process is left alone). The next launch first sends `SIGCONT` and `setpriority(…, 0)` to recorded processes that are still alive and match that identity, then re-applies the last saved mode. The file is deleted after a clean restore.
 
 ---
 
@@ -137,7 +137,7 @@ Requires Xcode Command Line Tools (Swift 5.9+; re-rendering `.icon` requires Ico
 ```bash
 make app        # release build (arm64 + x86_64 universal), assemble EcoCore.app, produce dist/EcoCore-<version>.zip with the app + install guide
 make open       # build and open the app
-make test       # run all tests (40 cases)
+make test       # run all tests (62 cases)
 make icon       # re-render the icon from Resources/AppIcon.icon into AppIcon.icns (falls back to the committed PNG without ictool)
 make clean      # clean .build, EcoCore.app and dist
 ```
@@ -175,7 +175,7 @@ Create `~/.config/ecocore/config.json`:
 - `freezeWhitelistBundleIDs`: apps that are never frozen in extreme mode (they are still pushed to efficiency cores);
 - `neverDemoteBundleIDs`: apps that are never demoted to efficiency cores in either mode (for example real-time audio or competitive games).
 
-Restart EcoCore after editing. Terminal apps (Terminal, iTerm, Warp, kitty, Ghostty, WezTerm, etc.) and meeting/IM apps (Zoom, Teams, FaceTime, WeChat, QQ, Feishu, etc.) are built-in exempt from freezing.
+Restart EcoCore after editing. Terminal apps (Terminal, iTerm, Warp, kitty, Ghostty, WezTerm, etc.) and meeting/IM apps (Zoom, Teams, FaceTime, WeChat, QQ, Feishu, etc.) are built-in exempt from freezing; third-party input methods installed in `/Library/Input Methods/` or `~/Library/Input Methods/` are exempt by path.
 
 ---
 
@@ -199,6 +199,7 @@ EcoCore/
 │   │   │   ├── AudioActivity.swift    # CoreAudio HAL output activity + per-process attribution
 │   │   │   ├── Mode.swift / EcoConfig.swift / ThrottleModel.swift
 │   │   │   ├── ModeController.swift   # state machine, tick, precise audio protection, restore verification
+│   │   │   ├── RestoreRecord.swift    # SIGKILL recovery record (pid + start time)
 │   │   │   ├── EcoLifecycle.swift     # signal / quit restore hooks
 │   │   │   └── Sysctl.swift
 │   │   └── UI/                    # SwiftUI menu-bar panel (Liquid Glass + legacy fallbacks)
@@ -206,7 +207,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate (quit and signal handling)
 │   └── EcoBench/                  # eco-bench: interleaved A/B power benchmark tool
-├── Tests/EcoCoreKitTests/         # 40 tests (unit + real syscall integration)
+├── Tests/EcoCoreKitTests/         # 62 tests (unit + real syscall integration)
 ├── Resources/                     # Info.plist, 安装说明.txt, AppIcon.icon (Icon Composer), AppIcon.icns, AppIcon-1024.png
 ├── docs/                          # real screenshots, DESIGN.md, AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh, make-icon.sh
@@ -215,7 +216,7 @@ EcoCore/
 
 ### Tests
 
-`swift test` runs **40** cases, all passing:
+`swift test` runs **62** cases, all passing:
 
 - **Battery and power**: AC, discharging, charging, `65535` sentinel fallback, plausible live IOKit readings, SMC PSTR fallback logic;
 - **Topology and sensors**: complete P/E index partition, M1 Pro hardware assertion, `host_processor_info` per-core sampling, `MetricsSampler` consistency;
@@ -223,7 +224,9 @@ EcoCore/
 - **Single-core throttle model**: no trigger within a 1-core budget, trigger at 4 cores of demand, recovery after repaying debt, maximum debt clamp, zero time step;
 - **Hardware adaptation**: chip tiering (M1 base/Pro/Max/Ultra, M2 Pro, M3 Max, M4 Pro, M5 base/Max, M7 Ultra, Intel, unknown); strategy name, heartbeat and scan parameters for tested E-core tiers (2 / 4 / 6 E cores); extreme budget always 1 core; local profile matches topology;
 - **Mode controller (injected fake runtime)**: synchronous off and residual retry, already-background processes skipped, rapid off not overwritten by stale state, extreme freeze/throttle/audio precise exemption, meeting foreground not throttled, `neverDemote` config;
-- **Real syscall integration tests (`LiveRestoreTests`)**: spawn real child processes and verify with real `setpriority` / `SIGSTOP` / `SIGCONT` / `proc_pidinfo`: efficiency mode `pri 31→4`; extreme mode background process `T`, foreground receives `SIGSTOP`; after off everything is restored to `pri 31`, `SIGCONT`, 0 residual; `shutdown()` restores everything the same way.
+- **Real syscall integration tests (`LiveRestoreTests`)**: spawn real child processes and verify with real `setpriority` / `SIGSTOP` / `SIGCONT` / `proc_pidinfo`: efficiency mode `pri 31→4`; extreme mode background process `T`, foreground receives `SIGSTOP`; after off everything is restored to `pri 31`, `SIGCONT`, 0 residual; `shutdown()` restores everything the same way;
+- **Recovery after SIGKILL (`CrashRestoreTests`)**: two consecutive controllers sharing a temporary record file simulate the kill; record written before demotion, no rewrite while the set is unchanged, pid reuse, damaged record, unwritable record;
+- **Inherited background state (`InheritedBackgroundTests`)**: inheritance and restore with real parent/child processes, continuous fork / exec while switching off, children that background themselves, attribution boundaries.
 
 Mode-controller unit tests inject a fake world through `EngineRuntime` and never touch real user processes; integration tests only act on temporary child processes they spawn themselves.
 
@@ -233,11 +236,14 @@ Mode-controller unit tests inject a fake world through `EngineRuntime` and never
 
 - **Single core is not hard affinity**: macOS exposes no public hard CPU-affinity API. Extreme mode is "freeze background + one-core CPU-time token bucket on the foreground": the frontmost app is suspended in slices rather than pinned to a specific core. The impact on interactivity is smaller than the impact on throughput.
 - **Efficiency mode pauses nothing**: if an app spawns many threads at once, they still queue on the E cores, just limited to E-core throughput overall.
-- **Background freeze relies on the heartbeat**: in extreme mode background apps wake briefly on the strategy period. If an app relies on strict wall-clock timers (custom keep-alive, local port services), add it to `freezeWhitelistBundleIDs`. Terminal and meeting apps are exempt by default.
+- **Background freeze relies on the heartbeat**: in extreme mode background apps wake briefly on the strategy period. If an app relies on strict wall-clock timers (custom keep-alive, local port services), add it to `freezeWhitelistBundleIDs`. Terminal apps, meeting apps and third-party input methods are exempt by default.
 - **Precise audio protection**: macOS 14.4+ exempts only the app group actually producing audio; older systems or CoreAudio attribution failures fall back to pausing freeze and throttle globally.
 - **System processes are out of scope**: `launchd`, WindowServer, Finder, Dock and similar are protected by system-path rules and never demoted or frozen.
 - **Not a Mac App Store app**: cross-process operations (`setpriority` / `kill`) forbid App Sandbox; ad-hoc signed, suited to self-builds and GitHub distribution. For Developer ID signing and notarization, replace the `codesign` arguments in `scripts/build_app.sh`.
-- **State restoration is best-effort**: `SIGTERM`, `SIGINT`, normal quit and clicking Off all restore synchronously with read-back verification; if the app is `SIGKILL`ed or force-quit, demoted processes stay at background priority until they exit (the semantics of `PRIO_DARWIN_BG`); reopen EcoCore and switch it off once to restore everything alive.
+- **State restoration is best-effort**: `SIGTERM`, `SIGINT`, normal quit and clicking Off all restore synchronously with read-back verification; if the app is `SIGKILL`ed or force-quit, demoted or frozen processes stay that way until EcoCore is reopened, which restores them automatically.
+- **Processes that put themselves in the background cannot be restored from outside**: a child started with, say, `taskpolicy -b` from a demoted process owns its background flag, and an external `setpriority(…, 0)` cannot clear it. After switching off it stays in the residual count until it exits (checked every 5 seconds).
+- **Other users' processes cannot be restored**: root processes started from a demoted terminal (`login` in a new tab, `sudo` commands) inherit the background state too, but without root EcoCore can neither restore nor verify them, so they are not part of the residual count; they stay at background priority until they exit. User shells started through `login` are restored normally.
+- **Children whose parent has exited may not be attributable**: if the parent exits (ppid becomes 1) before a scan has seen the child, EcoCore cannot tell whether the background state came from itself. It treats the child as originally background: not restored and not counted as residual. Attribution compares start times on the system clock, so children born while a mode is on may be treated the same way if the clock is set back.
 - **Intel Macs**: `CoreTopology` identifies a symmetric CPU (no E cores); Efficiency cores still applies background QoS but brings no P/E migration gain.
 - **Power source**: on macOS 27, `PowerTelemetryData` freezes for unentitled processes, so EcoCore reads whole-system watts in real time from the root-free AppleSMC `PSTR` key and falls back to IOKit telemetry. Availability on Intel or future macOS versions has not been verified on device.
 - **Battery-life numbers**: the battery-life figures in this README and the audit report are light-load model extrapolations (not measured), clearly labeled as such; real battery life varies with workload, screen brightness and battery state.

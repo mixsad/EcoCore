@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/proc_info.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 
 int ec_list_pids(pid_t *buffer, int max_count) {
     if (buffer == NULL || max_count <= 0) return 0;
@@ -29,6 +30,19 @@ int ec_bsdinfo(pid_t pid, ec_bsdinfo_t *out) {
     out->uid = info.pbi_uid;
     memcpy(out->comm, info.pbi_comm, sizeof(out->comm) < sizeof(info.pbi_comm) ? sizeof(out->comm) : sizeof(info.pbi_comm));
     out->comm[sizeof(out->comm) - 1] = '\0';
+    return 0;
+}
+
+int ec_proc_origin(pid_t pid, pid_t *ppid, uint64_t *start_us) {
+    if (pid <= 0 || ppid == NULL || start_us == NULL) return -1;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    memset(&info, 0, sizeof(info));
+    if (sysctl(mib, 4, &info, &size, NULL, 0) != 0 || size != sizeof(info)) return -1;
+    *ppid = info.kp_eproc.e_ppid;
+    struct timeval start = info.kp_proc.p_starttime;
+    *start_us = (uint64_t)start.tv_sec * 1000000ull + (uint64_t)start.tv_usec;
     return 0;
 }
 
@@ -81,6 +95,17 @@ int ec_pid_priority(pid_t pid, int32_t *priority) {
     int n = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info));
     if (n != (int)sizeof(info)) return -1;
     *priority = info.pti_priority;
+    // A child forked (without exec) by a background process keeps a stale pti_priority of 31
+    // while its threads already run at 4, so trust the inherited policy flags as well.
+    // Values from xnu bsd/sys/proc_info.h; not exposed in the public SDK.
+    const uint32_t flag_darwinbg = 0x8000, flag_ext_darwinbg = 0x10000;
+    struct proc_bsdinfo bsd;
+    memset(&bsd, 0, sizeof(bsd));
+    if (*priority > 4 &&
+        proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) == (int)sizeof(bsd) &&
+        (bsd.pbi_flags & (flag_darwinbg | flag_ext_darwinbg))) {
+        *priority = 4;
+    }
     return 0;
 }
 

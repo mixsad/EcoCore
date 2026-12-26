@@ -508,6 +508,31 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertTrue(world.signals(for: 901).contains(SIGSTOP), "background apps still freeze during a call")
     }
 
+    func testInputMethodsAreNeverFrozenButStillDemoted() {
+        let world = FakeWorld()
+        let paths = [
+            "/Library/Input Methods/VendorIME.app",
+            NSHomeDirectory() + "/Library/Input Methods/UserIME.app",
+            // Same folder name elsewhere is an ordinary app.
+            "/Applications/Library/Input Methods/Fake.app"
+        ]
+        let pids: [pid_t] = [950, 951, 952]
+        world.configure(
+            entries: zip(pids, paths).map { makeEntry(pid: $0, name: "App\($0)", bundlePath: $1, bundleID: "com.test.app\($0)") },
+            groups: zip(pids, paths).map { makeGroup($1, id: "com.test.app\($0)", name: "App\($0)", pids: [$0]) },
+            frontmost: nil,
+            alive: Set(pids)
+        )
+        let controller = ModeController(runtime: world.makeRuntime(), config: EcoConfig(), tickInterval: 0.02, strategy: fastStrategy())
+        defer { controller.shutdown() }
+
+        controller.setMode(.extreme)
+        XCTAssertTrue(waitUntil { world.signals(for: 952).contains(SIGSTOP) })
+        XCTAssertFalse(world.signals(for: 950).contains(SIGSTOP), "system-wide input method must not be frozen")
+        XCTAssertFalse(world.signals(for: 951).contains(SIGSTOP), "per-user input method must not be frozen")
+        XCTAssertEqual(world.demotedPids, [950, 951, 952], "the exemption covers freezing only")
+    }
+
     func testNeverDemoteConfigIsHonored() {
         let world = FakeWorld()
         let app = makeEntry(pid: 700, name: "Keeper", bundlePath: "/Applications/Keeper.app", bundleID: "com.test.keeper")

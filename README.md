@@ -83,11 +83,11 @@ EcoCore 是一个原生 SwiftUI 菜单栏应用（`LSUIElement`）。它只使�
 
 EcoCore 只通过三种系统调用影响其他进程：`setpriority(PRIO_DARWIN_PROCESS, …)`、`kill(SIGSTOP/SIGCONT)` 和读取 `task_info` CPU 时间；**不安装 LaunchAgent / 守护进程 / 内核扩展，不改电源计划、刷新率或亮度，不注入进程**。
 
-- **记录原始状态**：扫描时如果某个进程本来就是后台优先级（`pri ≤ 4`，例如用户自己用 `taskpolicy -b` 启动的进程），EcoCore 不碰它，恢复时也不会把它错误提升到普通优先级。
+- **记录原始状态**：扫描时如果某个进程本来就是后台优先级（`pri ≤ 4`，例如用户自己用 `taskpolicy -b` 启动的进程），EcoCore 不碰它，恢复时也不会把它错误提升到普通优先级。被降级的进程 fork 出的子进程会继承后台状态，EcoCore 按父子关系与启动时间识别它们，关闭时一并恢复；恢复前后都会补扫，并在关闭后约 1 秒内继续补扫（退出时为同步补扫），覆盖两次扫描之间新生的子进程，以及恰好在恢复瞬间 fork / exec 的进程。
 - **同步关闭**：点击「关闭」时 `ModeController.setMode(.off)` 是同步的——返回前已向全部冻结/限速进程发 `SIGCONT` 并对全部被降级 pid 调 `setpriority(…, 0)`。
-- **恢复核验与重试**：关闭后会用 `PROC_PIDTASKINFO.pti_priority` 逐个回读优先级；若某个进程因 fork/exec 竞争仍在后台优先级，轻量定时器会重试直到清零，状态行显示 `已恢复系统默认调度 · 0 残留进程`。
+- **恢复核验与重试**：关闭后会逐个回读优先级；若某个进程仍在后台优先级，轻量定时器会有限次重试（最多 20 次）。全部恢复时状态行显示 `已恢复系统默认调度 · 0 残留进程`；达到上限仍未恢复的进程会继续计入残留数，不会报成 0。
 - **多条退出路径**：面板右上角电源按钮、`⌘Q` / `NSApp.terminate`、`SIGTERM`、`SIGINT`、`deinit` 都会调用同一个恢复入口；正常退出会把 `ecocore.mode` 写回 `off`。
-- **极端情况**：如果 App 被 `SIGKILL` / 强制退出，恢复钩子没有机会运行——这是用户态工具的物理边界。此时之前被降级的进程会保持后台优先级，重新打开 EcoCore 再关闭即可全量恢复；App 也会按上次保存的模式重新接管。详见 [`docs/AUDIT-REPORT.md`](docs/AUDIT-REPORT.md) 的恢复审计。
+- **极端情况**：如果 App 被 `SIGKILL` / 强制退出，恢复钩子没有机会运行，被降级或冻结的进程会暂时停在原状态。为此 EcoCore 在降级或暂停任何进程**之前**，先把它的 pid 与启动时间写入 `~/Library/Application Support/EcoCore/restore-record.json`（写入失败就不碰该进程）；下次启动时先对仍存活且身份匹配的进程执行 `SIGCONT` 与 `setpriority(…, 0)`，再按上次保存的模式重新接管。干净恢复后该文件会被删除。
 
 ---
 
@@ -137,7 +137,7 @@ open /Applications/EcoCore.app
 ```bash
 make app        # 编译 release（arm64 + x86_64 通用二进制）、组装 EcoCore.app、生成含 App + 安装说明的 dist/EcoCore-<版本>.zip
 make open       # 构建并打开 App
-make test       # 运行全部测试（40 个用例）
+make test       # 运行全部测试（62 个用例）
 make icon       # 从 Resources/AppIcon.icon 重渲染图标并生成 AppIcon.icns（无 ictool 时回退到已提交 PNG）
 make clean      # 清理 .build、EcoCore.app、dist
 ```
@@ -175,7 +175,7 @@ swift run eco-bench --help     # 功耗审计基准工具
 - `freezeWhitelistBundleIDs`：极致模式下永不冻结的 App（仍会被压到能效核）；
 - `neverDemoteBundleIDs`：两种模式下都不降级到能效核的 App（如实时音频 / 竞技游戏）。
 
-修改后重启 EcoCore 生效。终端类 App（Terminal、iTerm、Warp、kitty、Ghostty、WezTerm 等）和会议 / IM 类 App（Zoom、Teams、FaceTime、微信、QQ、飞书等）在内置名单中默认豁免冻结。
+修改后重启 EcoCore 生效。终端类 App（Terminal、iTerm、Warp、kitty、Ghostty、WezTerm 等）和会议 / IM 类 App（Zoom、Teams、FaceTime、微信、QQ、飞书等）在内置名单中默认豁免冻结；安装在 `/Library/Input Methods/` 与 `~/Library/Input Methods/` 下的第三方输入法按路径豁免冻结。
 
 ---
 
@@ -199,6 +199,7 @@ EcoCore/
 │   │   │   ├── AudioActivity.swift    # CoreAudio HAL 输出活动 + 进程级音频归因
 │   │   │   ├── Mode.swift / EcoConfig.swift / ThrottleModel.swift
 │   │   │   ├── ModeController.swift   # 状态机、tick、精确音频保护、恢复核验
+│   │   │   ├── RestoreRecord.swift    # 强杀恢复记录（pid + 启动时间）
 │   │   │   ├── EcoLifecycle.swift     # 信号 / 退出恢复钩子
 │   │   │   └── Sysctl.swift
 │   │   └── UI/                    # SwiftUI 菜单栏面板（Liquid Glass + 旧系统回退）
@@ -206,7 +207,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate（退出与信号处理）
 │   └── EcoBench/                  # eco-bench：A/B 交错功耗基准工具
-├── Tests/EcoCoreKitTests/         # 40 个测试（单元 + 真实系统调用集成测试）
+├── Tests/EcoCoreKitTests/         # 62 个测试（单元 + 真实系统调用集成测试）
 ├── Resources/                     # Info.plist、安装说明.txt、AppIcon.icon（Icon Composer）、AppIcon.icns、AppIcon-1024.png
 ├── docs/                          # 真机截图、DESIGN.md、AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh、make-icon.sh
@@ -215,7 +216,7 @@ EcoCore/
 
 ### 测试
 
-`swift test` 共 **40** 个用例，全部通过：
+`swift test` 共 **62** 个用例，全部通过：
 
 - **电池与功耗**：AC 供电、放电、充电、`65535` 哨兵回退、真实 IOKit 读取合理性、SMC PSTR 回退逻辑；
 - **拓扑与传感器**：P/E 索引完整性、M1 Pro 硬件断言、`host_processor_info` 每核采样、`MetricsSampler` 一致性；
@@ -223,7 +224,9 @@ EcoCore/
 - **单核限速模型**：1 核预算内不触发、4 核超支触发、还债恢复、最大债务截断、0 时间步；
 - **硬件自适应**：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）；已测 E 核档位（2 / 4 / 6 个 E 核）的策略名、心跳与扫描参数；极致单核预算恒为 1 核；本机 profile 与拓扑一致；
 - **模式控制器（注入假运行时）**：同步关闭与残留重试、已 BG 进程跳过、快速切 off 不被旧状态覆盖、极致冻结/限速/音频精确豁免、会议前台不限速、`neverDemote` 配置；
-- **真实系统调用集成测试（`LiveRestoreTests`）**：启动真实子进程并用真实 `setpriority` / `SIGSTOP` / `SIGCONT` / `proc_pidinfo` 验证：能效模式 `pri 31→4`；极致模式后台进程 `T`、前台收到 `SIGSTOP`；关闭后立即全部恢复 `pri 31`、`SIGCONT`、0 残留；`shutdown()` 后同样全恢复。
+- **真实系统调用集成测试（`LiveRestoreTests`）**：启动真实子进程并用真实 `setpriority` / `SIGSTOP` / `SIGCONT` / `proc_pidinfo` 验证：能效模式 `pri 31→4`；极致模式后台进程 `T`、前台收到 `SIGSTOP`；关闭后立即全部恢复 `pri 31`、`SIGCONT`、0 残留；`shutdown()` 后同样全恢复；
+- **强杀恢复（`CrashRestoreTests`）**：两个先后创建的控制器共用临时记录文件模拟强杀；先落盘后降级、集合不变不写盘、pid 复用、记录损坏、无法写盘；
+- **后台状态继承（`InheritedBackgroundTests`）**：真实父子进程的继承与恢复、关闭瞬间持续 fork / exec、自行进入后台的子进程、归因边界。
 
 模式控制器的单元测试使用 `EngineRuntime` 注入假世界，不触碰真实用户进程；集成测试只作用于自己启动的临时子进程。
 
@@ -233,11 +236,14 @@ EcoCore/
 
 - **单核不是硬亲和**：macOS 无公开的硬 CPU 亲和 API，极致模式是「后台冻结 + 前台 1 核 CPU 时间令牌桶」，前台 App 会被切片挂起而非固定绑在某一个核；对交互响应的影响小于对吞吐的限制。
 - **能效模式不暂停任何东西**：如果某个 App 同时多开大量线程，它们仍会在 E 核上排队执行，只是总吞吐被限制在 E 核级别。
-- **后台冻结依赖心跳**：极致模式下后台 App 按策略周期短暂醒来；如果 App 依赖严格的墙钟定时器（如自建长连接心跳、本地端口服务），请把它加入 `freezeWhitelistBundleIDs`。终端与会议 App 已内置豁免。
+- **后台冻结依赖心跳**：极致模式下后台 App 按策略周期短暂醒来；如果 App 依赖严格的墙钟定时器（如自建长连接心跳、本地端口服务），请把它加入 `freezeWhitelistBundleIDs`。终端、会议 App 与第三方输入法已内置豁免。
 - **音频精确保护**：macOS 14.4+ 只豁免真正发声的 App 组；旧系统或 CoreAudio 无法列出进程时回退为全局暂缓冻结与限速。
 - **系统保护进程不在范围内**：`launchd`、WindowServer、Finder、Dock 等由系统路径规则保护，永远不被降级或冻结。
 - **不是 Mac App Store 应用**：需要跨进程操作（`setpriority` / `kill`），不能启用 App Sandbox；ad-hoc 签名，适合自建与 GitHub 分发。若需 Developer ID 签名与公证，替换 `scripts/build_app.sh` 中的 `codesign` 参数即可。
-- **状态恢复是尽力而为**：`SIGTERM`、`SIGINT`、正常退出、点击关闭都有同步恢复与回读核验；如果 App 被 `SIGKILL` 或强杀，之前被降级的进程会保持后台优先级直到各自退出（这是 `PRIO_DARWIN_BG` 的语义决定，重新打开 EcoCore 并再关闭一次即可恢复所有存活进程）。
+- **状态恢复是尽力而为**：`SIGTERM`、`SIGINT`、正常退出、点击关闭都有同步恢复与回读核验；如果 App 被 `SIGKILL` 或强杀，之前被降级或冻结的进程会保持原状，直到重新打开 EcoCore 时自动恢复。
+- **自行进入后台的进程无法从外部恢复**：在被降级的进程里用 `taskpolicy -b` 等方式启动的子进程，其后台标志属于进程自身，外部 `setpriority(…, 0)` 清除不了；关闭后它会一直计入残留数，直到该进程退出（每 5 秒检查一次）。
+- **其他用户的进程无法恢复**：被降级的终端启动的 root 进程（新标签页的 `login`、`sudo` 命令）同样会继承后台状态，但 EcoCore 没有 root 权限，既不能恢复也不能核验它们，因此不计入残留数；它们会保持后台优先级直到退出。经由 `login` 启动的用户 shell 可以正常恢复。
+- **父进程已退出的子进程可能无法归因**：如果子进程在被扫描到之前父进程就已退出（ppid 变为 1），EcoCore 无法判断其后台状态是否来自自己，会按「原本就在后台」处理，不恢复也不计入残留。归因依赖系统时钟比较启动时间，若模式运行期间系统时间被回拨，期间新生的子进程也可能被这样处理。
 - **Intel Mac**：`CoreTopology` 会识别为对称核心（无 E 核）；「能效核心」模式仍会施加后台 QoS，但不会带来 P/E 核迁移收益。
 - **功耗来源**：macOS 27 上未授权进程的 `PowerTelemetryData` 会冻结，EcoCore 改用无 root 的 AppleSMC `PSTR` 实时整机瓦数；不可用时回退到 IOKit 遥测。Intel 或未来 macOS 的 PSTR 可用性未实机验证。
 - **续航口径**：README 与审计报告中的续航数字为轻载场景模型外推（非实测），已明确标注；实际续航会随负载强度、屏幕亮度与电池状态变化。

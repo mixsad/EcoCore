@@ -74,6 +74,14 @@ public struct EngineRuntime {
     public var priority: (pid_t) -> Int32?
     /// PIDs currently producing audio output (macOS 14.4+); empty when attribution is unavailable.
     public var audioActivePids: () -> Set<pid_t>
+    /// Process start time (microseconds since the epoch): with the pid, a process identity that
+    /// survives pid reuse. `nil` when unavailable.
+    public var startTime: (pid_t) -> UInt64?
+    /// Parent of a process missing from `scan`, such as the root-owned `login` between a terminal
+    /// and its shell.
+    public var parent: (pid_t) -> pid_t?
+    /// Where touched processes are recorded for recovery after a SIGKILL; `nil` disables it.
+    public var recordURL: URL?
 
     public init(
         scan: @escaping () -> [ProcessEntry],
@@ -86,7 +94,10 @@ public struct EngineRuntime {
         cpuTimeNs: @escaping (pid_t) -> UInt64?,
         monotonicMs: @escaping () -> Double,
         priority: @escaping (pid_t) -> Int32? = { _ in nil },
-        audioActivePids: @escaping () -> Set<pid_t> = { [] }
+        audioActivePids: @escaping () -> Set<pid_t> = { [] },
+        startTime: @escaping (pid_t) -> UInt64? = { _ in nil },
+        parent: @escaping (pid_t) -> pid_t? = { _ in nil },
+        recordURL: URL? = nil
     ) {
         self.scan = scan
         self.makeGroups = makeGroups
@@ -99,6 +110,9 @@ public struct EngineRuntime {
         self.monotonicMs = monotonicMs
         self.priority = priority
         self.audioActivePids = audioActivePids
+        self.startTime = startTime
+        self.parent = parent
+        self.recordURL = recordURL
     }
 
     public static func live() -> EngineRuntime {
@@ -117,7 +131,10 @@ public struct EngineRuntime {
             cpuTimeNs: { pid in EcoSys.cpuTimeNs(pid) },
             monotonicMs: { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0 },
             priority: { pid in EcoSys.priority(pid) },
-            audioActivePids: { AudioActivity.activeOutputPIDs() }
+            audioActivePids: { AudioActivity.activeOutputPIDs() },
+            startTime: { pid in EcoSys.startTime(pid) },
+            parent: { pid in EcoSys.parent(pid) },
+            recordURL: RestoreRecord.defaultURL
         )
     }
 }
@@ -134,6 +151,16 @@ enum EcoSys {
     static func priority(_ pid: pid_t) -> Int32? {
         var value: Int32 = 0
         return ec_pid_priority(pid, &value) == 0 ? value : nil
+    }
+
+    static func startTime(_ pid: pid_t) -> UInt64? {
+        var ppid: pid_t = 0, start: UInt64 = 0
+        return ec_proc_origin(pid, &ppid, &start) == 0 ? start : nil
+    }
+
+    static func parent(_ pid: pid_t) -> pid_t? {
+        var ppid: pid_t = 0, start: UInt64 = 0
+        return ec_proc_origin(pid, &ppid, &start) == 0 ? ppid : nil
     }
 
     static func cpuTimeNs(_ pid: pid_t) -> UInt64? {
@@ -163,6 +190,8 @@ public final class ModeController: ModeControlling {
     }
 
     private var timer: DispatchSourceTimer?
+    /// Retries are exhausted; only waiting for the remaining processes to exit.
+    private var isTimerSlow = false
     private var currentMode: EcoMode = .off
     private var tickIndex = 0
 
@@ -174,6 +203,19 @@ public final class ModeController: ModeControlling {
     /// Pids whose priority still needs to be verified after a restore. While non-empty the
     /// engine keeps a lightweight verification timer running and retries until clean.
     private var pendingRestoreCheck = Set<pid_t>()
+    /// Verification passes since the last restore. A process that put *itself* in the background
+    /// cannot be recovered from outside, so retries stop at the limit and it stays reported.
+    private var restoreAttempts = 0
+    private let maxRestoreAttempts = 20
+    /// Identity of every process we demoted or stopped, and what `recordURL` currently holds.
+    private var records: [pid_t: RestoreRecord] = [:]
+    private var savedRecords: [pid_t: RestoreRecord] = [:]
+    private var recordError: String?
+    /// When the processes restored last had been demoted; kept for a moment after the restore.
+    /// A fork in flight has already copied the background state but shows up in a scan only later,
+    /// and a restore that hits a process in the middle of an exec is lost.
+    private var restoredParents: [pid_t: ClosedRange<UInt64>] = [:]
+    private var lateSweepsLeft = 0
     /// Background app groups paused in extreme mode.
     private struct FrozenGroup {
         var pids: [pid_t]
@@ -207,6 +249,7 @@ public final class ModeController: ModeControlling {
             maxDebtMs: resolved.maxDebtMs
         )
         queue.setSpecific(key: queueKey, value: true)
+        queue.sync { recoverLocked() }
     }
 
     deinit {
@@ -249,12 +292,18 @@ public final class ModeController: ModeControlling {
             _ = restoreEverythingLocked()
             // Immediate setpriority is synchronous; a couple of short retries make sure nothing
             // is left behind even if a process was mid-exit during the first pass.
+            for _ in 0..<10 where lateSweepsLeft > 0 {
+                usleep(10_000)
+                sweepLateChildrenLocked()
+            }
             var attempts = 0
             while !pendingRestoreCheck.isEmpty && attempts < 3 {
                 usleep(10_000)
                 _ = verifyRestoreLocked()
                 attempts += 1
             }
+            restoredParents.removeAll()
+            lateSweepsLeft = 0
             currentMode = .off
             publishOffStatusLocked()
         }
@@ -263,6 +312,65 @@ public final class ModeController: ModeControlling {
         } else {
             queue.sync(execute: block)
         }
+    }
+
+    // MARK: - Crash recovery
+
+    /// Undoes whatever a previous, killed instance left behind.
+    private func recoverLocked() {
+        guard let url = runtime.recordURL else { return }
+        savedRecords = RestoreRecord.load(from: url)
+        guard !savedRecords.isEmpty else { return }
+        records = savedRecords.filter { $0.key > 1 && runtime.startTime($0.key) == $0.value.startTime }
+        for (pid, record) in records {
+            runtime.signal(pid, SIGCONT)
+            if record.demotedAt != nil { clampedPids.insert(pid) }
+        }
+        _ = restoreEverythingLocked()
+        if !pendingRestoreCheck.isEmpty || lateSweepsLeft > 0 { startTimerLocked() }
+        publishOffStatusLocked()
+    }
+
+    /// Records processes before they are demoted or stopped. Returns the pids that may be
+    /// touched: anything that could not be recorded must be left alone.
+    /// `inherited`: background since birth, so the start time is the demotion time.
+    @discardableResult
+    private func recordLocked(_ pids: [pid_t], demoting: Bool, inherited: Bool = false) -> [pid_t] {
+        var ready: [pid_t] = []
+        for pid in pids {
+            if let known = records[pid], !demoting || known.demotedAt != nil {
+                ready.append(pid)
+            } else if let start = runtime.startTime(pid) {
+                // A repeated restore keeps the original demotion time: older children are not ours.
+                let since = inherited ? restoredParents[pid]?.lowerBound ?? start : Self.nowMicros()
+                records[pid] = RestoreRecord(pid: pid, startTime: start, demotedAt: demoting ? since : nil)
+                ready.append(pid)
+            } else if runtime.recordURL == nil {
+                ready.append(pid)
+            }
+        }
+        return saveRecordsLocked() ? ready : []
+    }
+
+    /// Writes the record only when the set changed.
+    private func saveRecordsLocked() -> Bool {
+        guard let url = runtime.recordURL, records != savedRecords else {
+            recordError = nil
+            return true
+        }
+        do {
+            try RestoreRecord.save(records, to: url)
+            savedRecords = records
+            recordError = nil
+            return true
+        } catch {
+            recordError = error.localizedDescription
+            return false
+        }
+    }
+
+    private static func nowMicros() -> UInt64 {
+        UInt64(Date().timeIntervalSince1970 * 1_000_000)
     }
 
     // MARK: - State transitions
@@ -284,7 +392,7 @@ public final class ModeController: ModeControlling {
         throttleModel.reset()
 
         if mode == .off {
-            if pendingRestoreCheck.isEmpty {
+            if pendingRestoreCheck.isEmpty && lateSweepsLeft == 0 {
                 stopTimerLocked()
             } else {
                 // Keep a slow timer alive until every touched process is verified restored.
@@ -297,12 +405,14 @@ public final class ModeController: ModeControlling {
         }
     }
 
-    private func startTimerLocked() {
+    private func startTimerLocked(slow: Bool = false) {
         stopTimerLocked()
+        isTimerSlow = slow
+        let interval = slow ? tickInterval * 50 : tickInterval
         let source = DispatchSource.makeTimerSource(queue: queue)
         source.schedule(
-            deadline: .now() + tickInterval,
-            repeating: tickInterval,
+            deadline: .now() + interval,
+            repeating: interval,
             leeway: .milliseconds(5)
         )
         source.setEventHandler { [weak self] in
@@ -333,7 +443,7 @@ public final class ModeController: ModeControlling {
             isAudioPaused: false,
             frontmostAppName: nil,
             lastUpdated: Date(),
-            lastError: nil,
+            lastError: recordError,
             lastRestoreClean: pendingRestoreCheck.isEmpty,
             residualProcessCount: pendingRestoreCheck.count
         ))
@@ -341,9 +451,16 @@ public final class ModeController: ModeControlling {
 
     /// Runs verification/retry in off state and stops the timer once everything is clean.
     private func serviceRestoreLocked() {
+        if currentMode == .off, lateSweepsLeft > 0 { sweepLateChildrenLocked() }
         _ = verifyRestoreLocked()
         if currentMode == .off {
-            if pendingRestoreCheck.isEmpty { stopTimerLocked() }
+            if lateSweepsLeft == 0 {
+                if pendingRestoreCheck.isEmpty {
+                    stopTimerLocked()
+                } else if restoreAttempts >= maxRestoreAttempts, !isTimerSlow {
+                    startTimerLocked(slow: true)
+                }
+            }
             publishOffStatusLocked()
         }
     }
@@ -355,18 +472,22 @@ public final class ModeController: ModeControlling {
             serviceRestoreLocked()
             return
         }
-        if !pendingRestoreCheck.isEmpty {
+        if !pendingRestoreCheck.isEmpty, restoreAttempts < maxRestoreAttempts {
             _ = verifyRestoreLocked()
         }
         tickIndex += 1
 
         let scanEvery = max(1, Int((strategy.scanInterval / tickInterval).rounded()))
         if tickIndex == 1 || tickIndex % scanEvery == 1 || cachedEntries.isEmpty {
-            var entries = runtime.scan()
-            entries.removeAll { $0.uid != myUID }
+            let entries = scanOwnedLocked()
             cachedEntries = entries
             cachedGroups = runtime.makeGroups(entries.filter { !$0.isProtected })
             pruneDeadLocked()
+            adoptInheritedLocked(entries)
+            if tickIndex > 1 {
+                restoredParents.removeAll()
+                lateSweepsLeft = 0
+            }
         }
 
         switch currentMode {
@@ -380,6 +501,14 @@ public final class ModeController: ModeControlling {
     }
 
     private func pruneDeadLocked() {
+        // Gone, or the pid now belongs to another process.
+        let stale = records.filter { runtime.startTime($0.key) != $0.value.startTime }.keys
+        for pid in stale {
+            records.removeValue(forKey: pid)
+            clampedPids.remove(pid)
+            pendingRestoreCheck.remove(pid)
+        }
+        pendingRestoreCheck = pendingRestoreCheck.filter { runtime.alive($0) }
         clampedPids = clampedPids.filter { runtime.alive($0) }
         originalBackgroundPids = originalBackgroundPids.filter { runtime.alive($0) }
         for id in Array(frozenGroups.keys) {
@@ -427,7 +556,7 @@ public final class ModeController: ModeControlling {
             isAudioGlobalPause: audioGlobalPause,
             frontmostAppName: frontmostName,
             lastUpdated: Date(),
-            lastError: nil,
+            lastError: recordError,
             lastRestoreClean: pendingRestoreCheck.isEmpty,
             residualProcessCount: pendingRestoreCheck.count
         ))
@@ -435,19 +564,91 @@ public final class ModeController: ModeControlling {
 
     /// Demotes every manageable process that is not already background and not already clamped.
     private func clampAllManageableLocked() {
+        var targets: [pid_t] = []
         for entry in manageableEntriesLocked() {
             let pid = entry.pid
             if clampedPids.contains(pid) || originalBackgroundPids.contains(pid) { continue }
             if let current = runtime.priority(pid), current <= EcoSys.backgroundPriorityCeiling {
                 // Already at background priority before EcoCore touched it — leave it alone so
-                // restore never promotes it above its original scheduling state.
-                originalBackgroundPids.insert(pid)
+                // restore never promotes it above its original scheduling state. A process we
+                // failed to restore earlier is not "original" and must stay reported.
+                if !pendingRestoreCheck.contains(pid) { originalBackgroundPids.insert(pid) }
                 continue
             }
-            if runtime.setBackground(pid, true) {
-                clampedPids.insert(pid)
+            targets.append(pid)
+        }
+        for pid in recordLocked(targets, demoting: true) where runtime.setBackground(pid, true) {
+            clampedPids.insert(pid)
+            pendingRestoreCheck.remove(pid)
+        }
+    }
+
+    /// Children of a demoted process are born in the background. Claims those that inherited the
+    /// state from us (protected ones included: they are only ever restored, never demoted or
+    /// frozen on their own account) so that they are restored too. Returns the new pids.
+    @discardableResult
+    private func adoptInheritedLocked(_ entries: [ProcessEntry]) -> [pid_t] {
+        guard !clampedPids.isEmpty || !restoredParents.isEmpty else { return [] }
+        let parents = Dictionary(entries.map { ($0.pid, $0.ppid) }, uniquingKeysWith: { first, _ in first })
+        let adopted = entries.filter { entry in
+            !clampedPids.contains(entry.pid)
+                && !originalBackgroundPids.contains(entry.pid)
+                && !pendingRestoreCheck.contains(entry.pid)
+                && isBackgroundLocked(entry.pid)
+                && (restoredParents[entry.pid] != nil || inheritedFromUsLocked(entry.pid, parents))
+        }.map(\.pid)
+        recordLocked(adopted, demoting: true, inherited: true)
+        clampedPids.formUnion(adopted)
+        return adopted
+    }
+
+    private func isBackgroundLocked(_ pid: pid_t) -> Bool {
+        runtime.priority(pid).map { $0 <= EcoSys.backgroundPriorityCeiling } ?? false
+    }
+
+    /// Walks up through background ancestors to the first one whose state is known.
+    private func inheritedFromUsLocked(_ pid: pid_t, _ parents: [pid_t: pid_t]) -> Bool {
+        var child = pid
+        for _ in 0..<64 {
+            guard let parent = parents[child] ?? runtime.parent(child), parent > 1 else { return false }
+            let wasRestored = restoredParents[parent]
+            if wasRestored != nil || clampedPids.contains(parent) {
+                guard let start = runtime.startTime(child) else { return false }
+                if let wasRestored, wasRestored.contains(start) { return true }
+                guard clampedPids.contains(parent),
+                      let demotedAt = records[parent]?.demotedAt else { return false }
+                return start >= demotedAt
+            }
+            // A native background or normal-priority parent cannot have passed our state on. The
+            // priority of other users' processes is unreadable; look past those.
+            if originalBackgroundPids.contains(parent) { return false }
+            if runtime.priority(parent) != nil, !isBackgroundLocked(parent) { return false }
+            child = parent
+        }
+        return false
+    }
+
+    private func undoDemotionLocked(_ pids: some Sequence<pid_t>) {
+        for pid in pids {
+            _ = runtime.setBackground(pid, false)
+            if let demotedAt = records[pid]?.demotedAt {
+                restoredParents[pid] = demotedAt...max(demotedAt, Self.nowMicros())
             }
         }
+    }
+
+    /// Finds and restores processes whose background state surfaced after the restore.
+    private func sweepLateChildrenLocked() {
+        lateSweepsLeft -= 1
+        let late = adoptInheritedLocked(scanOwnedLocked())
+        undoDemotionLocked(late)
+        clampedPids.subtract(late)
+        pendingRestoreCheck.formUnion(late)
+        if lateSweepsLeft == 0 { restoredParents.removeAll() }
+    }
+
+    private func scanOwnedLocked() -> [ProcessEntry] {
+        runtime.scan().filter { $0.uid == myUID }
     }
 
     // MARK: - Mode 1: efficiency cores only
@@ -524,7 +725,7 @@ public final class ModeController: ModeControlling {
             if isAudioProducer(group) { continue }
 
             if var frozen = frozenGroups[group.id] {
-                let newPids = group.pids.filter { !frozen.pids.contains($0) }
+                let newPids = recordLocked(group.pids.filter { !frozen.pids.contains($0) }, demoting: false)
                 if !newPids.isEmpty {
                     for pid in newPids { runtime.signal(pid, frozen.runningPulse ? SIGCONT : SIGSTOP) }
                     frozen.pids.append(contentsOf: newPids)
@@ -540,8 +741,10 @@ public final class ModeController: ModeControlling {
                     frozenGroups[group.id] = frozen
                 }
             } else {
-                for pid in group.pids { runtime.signal(pid, SIGSTOP) }
-                frozenGroups[group.id] = FrozenGroup(pids: group.pids, runningPulse: false)
+                let pids = recordLocked(group.pids, demoting: false)
+                if pids.isEmpty { continue }
+                for pid in pids { runtime.signal(pid, SIGSTOP) }
+                frozenGroups[group.id] = FrozenGroup(pids: pids, runningPulse: false)
             }
         }
 
@@ -593,11 +796,12 @@ public final class ModeController: ModeControlling {
                     elapsedMs: elapsedMs
                 )
                 if shouldStop {
-                    isThrottling = true
-                    for pid in frontGroup.pids where !throttleStoppedPids.contains(pid) {
+                    let running = frontGroup.pids.filter { !throttleStoppedPids.contains($0) }
+                    for pid in recordLocked(running, demoting: false) {
                         runtime.signal(pid, SIGSTOP)
                         throttleStoppedPids.insert(pid)
                     }
+                    isThrottling = !throttleStoppedPids.isEmpty
                 } else {
                     releaseThrottleStopsLocked()
                 }
@@ -633,6 +837,7 @@ public final class ModeController: ModeControlling {
             return true
         }
         if Exemptions.isCallApp(bundleIdentifier: group.bundleIdentifier) { return true }
+        if Exemptions.isInputMethod(bundlePath: group.bundlePath) { return true }
         return false
     }
 
@@ -661,6 +866,8 @@ public final class ModeController: ModeControlling {
     /// populated for verification. Never touches processes that were already background.
     @discardableResult
     private func restoreEverythingLocked() -> Int {
+        // Children born since the last scan.
+        if !clampedPids.isEmpty { adoptInheritedLocked(scanOwnedLocked()) }
         var touched = clampedPids
         for frozen in frozenGroups.values { touched.formUnion(frozen.pids) }
         touched.formUnion(throttleStoppedPids)
@@ -668,8 +875,17 @@ public final class ModeController: ModeControlling {
 
         releaseAllFrozenLocked()
         releaseThrottleStopsLocked()
-        for pid in clampedPids {
-            _ = runtime.setBackground(pid, false)
+        undoDemotionLocked(clampedPids)
+        // Children forked before their parent was restored. Repeat until a scan finds none; the
+        // late sweeps catch forks that were still in flight.
+        for _ in 0..<5 where !clampedPids.isEmpty {
+            let late = adoptInheritedLocked(scanOwnedLocked())
+            if late.isEmpty { break }
+            undoDemotionLocked(late)
+            touched.formUnion(late)
+        }
+        if clampedPids.contains(where: { records[$0] != nil }) {
+            lateSweepsLeft = max(5, Int(1.0 / tickInterval))
         }
         clampedPids.removeAll()
 
@@ -679,6 +895,8 @@ public final class ModeController: ModeControlling {
         }
         originalBackgroundPids.removeAll()
         pendingRestoreCheck = watch
+        restoreAttempts = 0
+        records = records.filter { watch.contains($0.key) }
 
         resetThrottleStateLocked()
         lastForegroundGroupID = nil
@@ -690,25 +908,38 @@ public final class ModeController: ModeControlling {
     /// (for example because setpriority raced with a fork/exec), retries and keeps it pending.
     @discardableResult
     private func verifyRestoreLocked() -> Int {
-        guard !pendingRestoreCheck.isEmpty else { return 0 }
+        restoreAttempts += 1
         for pid in Array(pendingRestoreCheck) {
-            if !runtime.alive(pid) {
-                pendingRestoreCheck.remove(pid)
+            let isReused = records[pid].map { runtime.startTime(pid) != $0.startTime } ?? false
+            if isReused || !runtime.alive(pid) {
+                settleLocked(pid)
                 continue
             }
             guard let current = runtime.priority(pid) else {
                 // Priority readback unavailable (e.g. test doubles) — cannot verify further.
-                pendingRestoreCheck.remove(pid)
+                settleLocked(pid)
                 continue
             }
             if current <= EcoSys.backgroundPriorityCeiling {
-                _ = runtime.setBackground(pid, false)
+                if restoreAttempts > maxRestoreAttempts { continue }
+                undoDemotionLocked([pid])
+                // Children forked since the previous attempt inherited the state as well.
+                if records[pid]?.demotedAt != nil { lateSweepsLeft = max(lateSweepsLeft, 5) }
                 if let after = runtime.priority(pid), after <= EcoSys.backgroundPriorityCeiling {
                     continue
                 }
             }
-            pendingRestoreCheck.remove(pid)
+            settleLocked(pid)
         }
+        _ = saveRecordsLocked()
         return pendingRestoreCheck.count
+    }
+
+    private func settleLocked(_ pid: pid_t) {
+        pendingRestoreCheck.remove(pid)
+        // A new mode may already hold this process again; then its record is still needed.
+        let isHeld = clampedPids.contains(pid) || throttleStoppedPids.contains(pid)
+            || frozenGroups.values.contains { $0.pids.contains(pid) }
+        if !isHeld { records.removeValue(forKey: pid) }
     }
 }

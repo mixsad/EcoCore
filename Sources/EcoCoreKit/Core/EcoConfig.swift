@@ -55,6 +55,13 @@ public enum Exemptions {
         return false
     }
 
+    /// Third-party input methods: freezing one blocks typing in every app.
+    public static func isInputMethod(bundlePath: String?) -> Bool {
+        guard let bundlePath else { return false }
+        return ["/Library/Input Methods/", NSHomeDirectory() + "/Library/Input Methods/"]
+            .contains { bundlePath.hasPrefix($0) }
+    }
+
     public static func isCallApp(bundleIdentifier: String?) -> Bool {
         guard let id = bundleIdentifier else { return false }
         return callBundleIDs.contains(id)
