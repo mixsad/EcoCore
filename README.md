@@ -138,7 +138,7 @@ open /Applications/EcoCore.app
 ```bash
 make app        # 编译 release（arm64 + x86_64 通用二进制）、组装 EcoCore.app、生成含 App + 安装说明的 dist/EcoCore-<版本>.zip
 make open       # 构建并打开 App
-make test       # 运行全部测试（62 个用例）
+make test       # 运行全部测试（70 个用例）
 make icon       # 从 Resources/AppIcon.icon 重渲染图标并生成 AppIcon.icns（无 ictool 时回退到已提交 PNG）
 make clean      # 清理 .build、EcoCore.app、dist
 ```
@@ -208,7 +208,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate（退出与信号处理）
 │   └── EcoBench/                  # eco-bench：A/B 交错功耗基准工具
-├── Tests/EcoCoreKitTests/         # 68 个测试（单元 + 真实系统调用集成测试）
+├── Tests/EcoCoreKitTests/         # 70 个测试（单元 + 真实系统调用集成测试）
 ├── Resources/                     # Info.plist、安装说明.txt、AppIcon.icon（Icon Composer）、AppIcon.icns、AppIcon-1024.png
 ├── docs/                          # 真机截图、DESIGN.md、AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh、make-icon.sh
@@ -217,11 +217,12 @@ EcoCore/
 
 ### 测试
 
-`swift test` 共 **68** 个用例，全部通过：
+`swift test` 共 **70** 个用例，全部通过：
 
 - **电池与功耗**：AC 供电、放电、充电、`65535` 哨兵回退、`CurrentCapacity` 以 mAh 上报时的回退、无电池机型识别（`isAvailable`）、真实 IOKit 读取合理性、SMC PSTR 回退逻辑；
 - **拓扑与传感器**：P/E 索引完整性、多性能簇拆分（含第三能效簇与 Intel 无性能簇布局）、本机内存总量与 `physicalMemory` 一致性、M1 Pro 硬件断言、`host_processor_info` 每核采样、`MetricsSampler` 一致性；
-- **进程扫描**：嵌套 `.app` 提取、helper 归组、受保护进程过滤、自身进程保护、已后台进程识别；
+- **进程扫描**：嵌套 `.app` 提取、helper 归组、受保护进程过滤、自身进程保护、已后台进程识别、归属到用户 App 的系统 XPC helper 保护；
+- **C 中间层（`CProcTests`）**：`proc_listallpids` 返回值是 PID 数量而非字节数，扫描必须覆盖全部进程；
 - **单核限速模型**：1 核预算内不触发、4 核超支触发、还债恢复、最大债务截断、0 时间步；
 - **硬件自适应**：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）；已测 E 核档位（2 / 4 / 6 个 E 核）的策略名、心跳与扫描参数；8 GB–128 GB 各内存配置的显示格式；Intel 超线程物理核与逻辑线程区分；极致单核预算恒为 1 核；本机 profile 与拓扑一致；
 - **模式控制器（注入假运行时）**：同步关闭与残留重试、已 BG 进程跳过、快速切 off 不被旧状态覆盖、极致冻结/限速/音频精确豁免、会议前台不限速、`neverDemote` 配置；
@@ -239,7 +240,7 @@ EcoCore/
 - **能效模式不暂停任何东西**：如果某个 App 同时多开大量线程，它们仍会在 E 核上排队执行，只是总吞吐被限制在 E 核级别。
 - **后台冻结依赖心跳**：极致模式下后台 App 按策略周期短暂醒来；如果 App 依赖严格的墙钟定时器（如自建长连接心跳、本地端口服务），请把它加入 `freezeWhitelistBundleIDs`。终端、会议 App 与第三方输入法已内置豁免。
 - **音频精确保护**：macOS 14.4+ 只豁免真正发声的 App 组；旧系统或 CoreAudio 无法列出进程时回退为全局暂缓冻结与限速。
-- **系统保护进程不在范围内**：`launchd`、WindowServer、Finder、Dock 等由系统路径规则保护，永远不被降级或冻结。
+- **系统保护进程不在范围内**：`launchd`、WindowServer、Finder、Dock 等由系统路径规则保护，永远不被降级或冻结；通过 responsibility API 归属到用户 App 的系统 XPC helper（如 `SafariPlatformSupport.Helper`）同样保护。
 - **不是 Mac App Store 应用**：需要跨进程操作（`setpriority` / `kill`），不能启用 App Sandbox；ad-hoc 签名，适合自建与 GitHub 分发。若需 Developer ID 签名与公证，替换 `scripts/build_app.sh` 中的 `codesign` 参数即可。
 - **状态恢复是尽力而为**：`SIGTERM`、`SIGINT`、正常退出、点击关闭都有同步恢复与回读核验；如果 App 被 `SIGKILL` 或强杀，之前被降级或冻结的进程会保持原状，直到重新打开 EcoCore 时自动恢复。
 - **自行进入后台的进程无法从外部恢复**：在被降级的进程里用 `taskpolicy -b` 等方式启动的子进程，其后台标志属于进程自身，外部 `setpriority(…, 0)` 清除不了；关闭后它会一直计入残留数，直到该进程退出（每 5 秒检查一次）。

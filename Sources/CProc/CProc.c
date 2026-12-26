@@ -13,9 +13,10 @@
 
 int ec_list_pids(pid_t *buffer, int max_count) {
     if (buffer == NULL || max_count <= 0) return 0;
-    int bytes = proc_listallpids(buffer, max_count * (int)sizeof(pid_t));
-    if (bytes <= 0) return 0;
-    return bytes / (int)sizeof(pid_t);
+    // proc_listallpids returns the number of PIDs written, not the byte count.
+    int count = proc_listallpids(buffer, max_count * (int)sizeof(pid_t));
+    if (count <= 0) return 0;
+    return count > max_count ? max_count : count;
 }
 
 int ec_bsdinfo(pid_t pid, ec_bsdinfo_t *out) {

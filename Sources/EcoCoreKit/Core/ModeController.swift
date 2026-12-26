@@ -597,9 +597,9 @@ public final class ModeController: ModeControlling {
                 && isBackgroundLocked(entry.pid)
                 && (restoredParents[entry.pid] != nil || inheritedFromUsLocked(entry.pid, parents))
         }.map(\.pid)
-        recordLocked(adopted, demoting: true, inherited: true)
-        clampedPids.formUnion(adopted)
-        return adopted
+        let recorded = recordLocked(adopted, demoting: true, inherited: true)
+        clampedPids.formUnion(recorded)
+        return recorded
     }
 
     private func isBackgroundLocked(_ pid: pid_t) -> Bool {

@@ -117,6 +117,27 @@ public final class ProcessScanner {
         return bundlePath.hasPrefix("/System/") || bundlePath.hasPrefix("/Library/Apple/")
     }
 
+    /// Decides whether a scanned process must never be throttled or frozen.
+    /// System helpers that merely *belong to* a user app through the responsibility API
+    /// (e.g. `/System/.../XPCServices/com.apple.SafariPlatformSupport.Helper` launched for a
+    /// third-party app) are protected: they live outside that app's bundle and can sit at a
+    /// naturally low priority that `setpriority` cannot promote back, so touching them would
+    /// leave a permanent residual. Apple apps whose executable really lives inside their own
+    /// bundle (including cryptexed Safari) remain manageable.
+    static func isProtectedEntry(execPath: String, bundlePath: String?, ownApp: Bool) -> Bool {
+        if ownApp { return true }
+        let systemExec = isSystemExecutablePath(execPath)
+        if systemExec {
+            let prefix = bundlePath.map { $0.hasSuffix("/") ? $0 : $0 + "/" }
+            let insideBundle = prefix.map { execPath.hasPrefix($0) } ?? false
+            if !insideBundle { return true }
+        }
+        if let bundlePath {
+            return isProtectedSystemBundle(bundlePath)
+        }
+        return false
+    }
+
     private func info(forBundleAt path: String) -> BundleInfo {
         if let cached = bundleCache[path] { return cached }
         var identifier: String?
@@ -198,13 +219,11 @@ public final class ProcessScanner {
 
             let systemExec = ProcessScanner.isSystemExecutablePath(execPath)
             let ownApp = pid == myPID || responsible == myPID || (myBundlePath != nil && bundlePath == myBundlePath)
-            var isProtected = ownApp
-            if !isProtected, let bundlePath {
-                isProtected = ProcessScanner.isProtectedSystemBundle(bundlePath)
-                if let mine = myBundlePath, bundlePath == mine { isProtected = true }
-            } else if !isProtected, systemExec {
-                isProtected = true
-            }
+            let isProtected = ProcessScanner.isProtectedEntry(
+                execPath: execPath,
+                bundlePath: bundlePath,
+                ownApp: ownApp
+            )
 
             entries.append(ProcessEntry(
                 pid: pid,

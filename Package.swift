@@ -42,7 +42,7 @@ let package = Package(
         ),
         .testTarget(
             name: "EcoCoreKitTests",
-            dependencies: ["EcoCoreKit"],
+            dependencies: ["EcoCoreKit", "CProc"],
             path: "Tests/EcoCoreKitTests"
         )
     ]

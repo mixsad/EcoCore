@@ -138,7 +138,7 @@ Requires Xcode Command Line Tools (Swift 5.9+; re-rendering `.icon` requires Ico
 ```bash
 make app        # release build (arm64 + x86_64 universal), assemble EcoCore.app, produce dist/EcoCore-<version>.zip with the app + install guide
 make open       # build and open the app
-make test       # run all tests (62 cases)
+make test       # run all tests (70 cases)
 make icon       # re-render the icon from Resources/AppIcon.icon into AppIcon.icns (falls back to the committed PNG without ictool)
 make clean      # clean .build, EcoCore.app and dist
 ```
@@ -208,7 +208,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate (quit and signal handling)
 │   └── EcoBench/                  # eco-bench: interleaved A/B power benchmark tool
-├── Tests/EcoCoreKitTests/         # 68 tests (unit + real syscall integration)
+├── Tests/EcoCoreKitTests/         # 70 tests (unit + real syscall integration)
 ├── Resources/                     # Info.plist, 安装说明.txt, AppIcon.icon (Icon Composer), AppIcon.icns, AppIcon-1024.png
 ├── docs/                          # real screenshots, DESIGN.md, AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh, make-icon.sh
@@ -217,11 +217,12 @@ EcoCore/
 
 ### Tests
 
-`swift test` runs **62** cases, all passing:
+`swift test` runs **70** cases, all passing:
 
 - **Battery and power**: AC, discharging, charging, `65535` sentinel fallback, `CurrentCapacity` reported in mAh fallback, battery-less model detection (`isAvailable`), plausible live IOKit readings, SMC PSTR fallback logic;
 - **Topology and sensors**: complete P/E index partition, multi-perf-level splitting (including a third efficiency level and Intel layouts without perf levels), installed RAM matches `physicalMemory`, M1 Pro hardware assertion, `host_processor_info` per-core sampling, `MetricsSampler` consistency;
-- **Process scanning**: nested `.app` extraction, helper grouping, protected-process filtering, self protection, already-background detection;
+- **Process scanning**: nested `.app` extraction, helper grouping, protected-process filtering, self protection, already-background detection, protection for system XPC helpers attributed to user apps;
+- **C shim (`CProcTests`)**: `proc_listallpids` returns a PID count (not bytes), and a scan must cover every process;
 - **Single-core throttle model**: no trigger within a 1-core budget, trigger at 4 cores of demand, recovery after repaying debt, maximum debt clamp, zero time step;
 - **Hardware adaptation**: chip tiering (M1 base/Pro/Max/Ultra, M2 Pro, M3 Max, M4 Pro, M5 base/Max, M7 Ultra, Intel, unknown); strategy name, heartbeat and scan parameters for tested E-core tiers (2 / 4 / 6 E cores); memory display formatting for 8 GB–128 GB configurations; physical vs. logical cores on hyper-threaded Intel Macs; extreme budget always 1 core; local profile matches topology;
 - **Mode controller (injected fake runtime)**: synchronous off and residual retry, already-background processes skipped, rapid off not overwritten by stale state, extreme freeze/throttle/audio precise exemption, meeting foreground not throttled, `neverDemote` config;
@@ -239,7 +240,7 @@ Mode-controller unit tests inject a fake world through `EngineRuntime` and never
 - **Efficiency mode pauses nothing**: if an app spawns many threads at once, they still queue on the E cores, just limited to E-core throughput overall.
 - **Background freeze relies on the heartbeat**: in extreme mode background apps wake briefly on the strategy period. If an app relies on strict wall-clock timers (custom keep-alive, local port services), add it to `freezeWhitelistBundleIDs`. Terminal apps, meeting apps and third-party input methods are exempt by default.
 - **Precise audio protection**: macOS 14.4+ exempts only the app group actually producing audio; older systems or CoreAudio attribution failures fall back to pausing freeze and throttle globally.
-- **System processes are out of scope**: `launchd`, WindowServer, Finder, Dock and similar are protected by system-path rules and never demoted or frozen.
+- **System processes are out of scope**: `launchd`, WindowServer, Finder, Dock and similar are protected by system-path rules and never demoted or frozen; system XPC helpers attributed to a user app via the responsibility API (for example `SafariPlatformSupport.Helper`) are protected too.
 - **Not a Mac App Store app**: cross-process operations (`setpriority` / `kill`) forbid App Sandbox; ad-hoc signed, suited to self-builds and GitHub distribution. For Developer ID signing and notarization, replace the `codesign` arguments in `scripts/build_app.sh`.
 - **State restoration is best-effort**: `SIGTERM`, `SIGINT`, normal quit and clicking Off all restore synchronously with read-back verification; if the app is `SIGKILL`ed or force-quit, demoted or frozen processes stay that way until EcoCore is reopened, which restores them automatically.
 - **Processes that put themselves in the background cannot be restored from outside**: a child started with, say, `taskpolicy -b` from a demoted process owns its background flag, and an external `setpriority(…, 0)` cannot clear it. After switching off it stays in the residual count until it exits (checked every 5 seconds).

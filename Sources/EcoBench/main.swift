@@ -582,7 +582,7 @@ let batteryMeta = BatteryMeta(
     powerWatts: initialBattery.powerWatts.map { codeSign($0, 1) }
 )
 let report = Report(
-    tool: "eco-bench 1.1.0",
+    tool: "eco-bench 1.2.0",
     timestamp: formatter.string(from: Date()),
     hostname: Host.current().localizedName ?? "Mac",
     hardware: hardwareMeta,

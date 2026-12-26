@@ -1,6 +1,6 @@
 # EcoCore 设计文档
 
-本文记录 EcoCore 1.1.0 的技术调研结论、硬件自适应策略、调度算法、恢复不变量、Liquid Glass UI 规格与测试/发布流程，供二次开发与 GitHub 贡献者参考。实测数据见 [`AUDIT-REPORT.md`](AUDIT-REPORT.md)。
+本文记录 EcoCore 1.2.0 的技术调研结论、硬件自适应策略、调度算法、恢复不变量、Liquid Glass UI 规格与测试/发布流程，供二次开发与 GitHub 贡献者参考。实测数据见 [`AUDIT-REPORT.md`](AUDIT-REPORT.md)。
 
 ## 1. 背景与目标
 
@@ -204,12 +204,14 @@ EcoCore 的目标：
 
 ### 8.1 测试策略
 
-- `swift test`：**46 个 XCTest**，全部通过：
+- `swift test`：**70 个 XCTest**，全部通过：
   - `BatteryReaderTests`（7 个）：AC / 放电 / 充电解析、`65535` 哨兵、`CurrentCapacity` mAh 回退、无电池机型 `isAvailable`、真实 IOKit 合理性；
-  - `CoreThrottleModelTests`（7 个）；`ProcessScannerTests`（4 个）；`EcoConfigTests`（3 个）；
+  - `CoreThrottleModelTests`（7 个）；`EcoConfigTests`（3 个）；
   - `SensorTests`（7 个）：P/E 索引、多性能簇拆分（含第三能效簇 / Intel 布局）、本机内存总量与 `physicalMemory` 一致、M1 Pro 硬件断言、每核采样、`MetricsSampler` 一致性、内存读取；
-  - `ModeControllerTests`（9 个，假运行时）：同步 off、已 BG 进程跳过、残留重试、快速切 off、极致冻结/限速/音频精确豁免/会议前台不限速/`neverDemote`、极致单核预算；
+  - `ProcessScannerTests`（5 个）：嵌套 `.app` 提取、helper 归组、受保护进程过滤、系统 XPC helper 保护规则、真实扫描包含自身；`CProcTests`（1 个）：`ec_list_pids` 返回 PID 数量而非字节数，扫描覆盖全部进程；
+  - `ModeControllerTests`（10 个，假运行时）：同步 off、已 BG 进程跳过、残留重试、快速切 off、极致冻结/限速/音频精确豁免/会议前台不限速/`neverDemote`、极致单核预算；
   - `HardwareProfileTests`（8 个）：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）、各 E 核档位策略、8 GB–128 GB 内存显示、Intel 超线程物理核/逻辑线程区分、单核预算恒为 1、本机 profile 与拓扑一致；
+  - `CrashRestoreTests`（8 个）与 `InheritedBackgroundTests`（13 个）：强杀恢复记录（pid + 启动时间）、继承后台状态的子进程识别与恢复、第三方输入法冻结保护、自行进入后台的残留边界；
   - `LiveRestoreTests`：启动真实子进程并调用真实 `setpriority` / `kill` / `proc_pidinfo` 的集成测试：能效模式全部 `pri 31→4`、极致模式后台进程 `T` 且前台收到 `SIGSTOP`、关闭后全部恢复 `pri 31` 且 0 残留、`shutdown()` 后同样全恢复。为避免机器繁忙时 BG worker 被饿死导致测试不稳定，CPU 时间使用真实读数 + 确定性增量叠加，但所有真实系统调用保留。
 - 真机恢复审计（详见 `AUDIT-REPORT.md`）：点击关闭、电源按钮退出、`SIGTERM`、极致冻结 53 个后台应用后关闭，用独立探针进程核对 `pti_priority` 与 `ps` 状态。
 
@@ -221,7 +223,7 @@ EcoCore 的目标：
 
 ## 9. 构建与发布
 
-- `scripts/build_app.sh [debug|release]`：`swift build --arch arm64 --arch x86_64` 生成通用二进制 → 从 `Resources/Info.plist` 读取版本 → 组装 `.app`（`Info.plist`、`AppIcon.icns`）→ `codesign --force --deep --sign -` → 校验签名 → 打包 `dist/EcoCore-<版本>/`（`EcoCore.app` + `安装说明.txt`）为 `dist/EcoCore-<版本>.zip`。当前版本 **1.1.0 (110)**，产物 `dist/EcoCore-1.1.0.zip`。
+- `scripts/build_app.sh [debug|release]`：`swift build --arch arm64 --arch x86_64` 生成通用二进制 → 从 `Resources/Info.plist` 读取版本 → 组装 `.app`（`Info.plist`、`AppIcon.icns`）→ `codesign --force --deep --sign -` → 校验签名 → 打包 `dist/EcoCore-<版本>/`（`EcoCore.app` + `安装说明.txt`）为 `dist/EcoCore-<版本>.zip`。当前版本 **1.2.0 (120)**，产物 `dist/EcoCore-1.2.0.zip`。
 - `scripts/make-icon.sh`：检测 Xcode 27 的 `ictool` 重渲染 `AppIcon-1024.png`（失败或不存在时保留已提交 PNG）→ 生成 16–1024 全尺寸 iconset → `iconutil -c icns`。
 - `.github/workflows/build.yml`：`macos-latest` runner 上 `swift test` → `./scripts/build_app.sh release` → `codesign --verify` / plist / 通用架构 / 压缩包布局校验（App + 安装说明）→ 上传 `dist/EcoCore-*.zip` artifact。
 - `.gitignore` 排除 `.build/`、`EcoCore.app/`、`dist/`、`.swiftpm/` 等构建产物；提交源码、`AppIcon.icon`、图标 PNG/ICNS、真机截图与文档。
@@ -230,7 +232,7 @@ EcoCore 的目标：
 ## 10. 已知边界与后续方向
 
 - macOS 无公开的硬 CPU 亲和 API，极致单核是「后台冻结 + 前台 1 核 CPU 时间令牌桶」，不是把进程永久固定到某个物理核。
-- `SIGKILL` 无法被捕获，恢复依赖下次启动时的重新接管与关闭；这是用户态方案边界。
+- `SIGKILL` 无法被捕获，恢复依赖下次启动时读取 `restore-record.json`、按 pid + 启动时间核验后先恢复再重新接管；正常退出、点击关闭与 `SIGTERM`/`SIGINT` 均同步恢复并写回 `off`。
 - 音频精确归因依赖 macOS 14.4+ HAL process object list；更老系统回退全局暂缓。
 - 分发签名：当前使用本地 ad-hoc 签名，没有 Apple Developer ID，无法做 Apple 公证；从浏览器下载的 App 会带 quarantine 标记。发布包内 `安装说明.txt` 指引用户在首次打开前执行 `xattr -dr com.apple.quarantine /Applications/EcoCore.app` 移除隔离标记，从而避免“Apple 无法验证”弹窗；要彻底免除此步骤，需要 Developer ID Application 证书 + `notarytool` 公证。
 - 续航数字为轻载场景模型外推（非实测），已明确标注；实际续航会随负载强度、屏幕亮度与电池状态变化。

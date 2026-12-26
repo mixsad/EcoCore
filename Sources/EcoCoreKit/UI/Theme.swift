@@ -15,7 +15,7 @@ enum EcoTheme {
     static let memory = Color(red: 0.36, green: 0.58, blue: 0.95)
 
     static let panelWidth: CGFloat = 400
-    static let version = "1.1.0"
+    static let version = "1.2.0"
 
     /// Tint for prominent controls (selected mode button).
     static func tint(for mode: EcoMode) -> Color {

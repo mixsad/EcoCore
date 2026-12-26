@@ -68,6 +68,43 @@ final class ProcessScannerTests: XCTestCase {
         XCTAssertFalse(groups.contains { $0.pids.contains(50) })
     }
 
+    func testProtectedClassificationCoversSystemHelpersAndCryptexApps() {
+        // A system XPC helper attributed to a third-party app via the responsibility API.
+        XCTAssertTrue(ProcessScanner.isProtectedEntry(
+            execPath: "/System/Library/PrivateFrameworks/SafariPlatformSupport.framework/Versions/A/XPCServices/com.apple.SafariPlatformSupport.Helper.xpc/Contents/MacOS/com.apple.SafariPlatformSupport.Helper",
+            bundlePath: "/Applications/WeChat.app",
+            ownApp: false
+        ))
+        // A user app whose executable lives in its own bundle stays manageable.
+        XCTAssertFalse(ProcessScanner.isProtectedEntry(
+            execPath: "/Applications/WeChat.app/Contents/MacOS/WeChat",
+            bundlePath: "/Applications/WeChat.app",
+            ownApp: false
+        ))
+        // Cryptexed Safari lives under /System but inside its own .app bundle.
+        XCTAssertFalse(ProcessScanner.isProtectedEntry(
+            execPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
+            bundlePath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+            ownApp: false
+        ))
+        // CoreServices apps and bare system binaries stay protected.
+        XCTAssertTrue(ProcessScanner.isProtectedEntry(
+            execPath: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+            bundlePath: "/System/Library/CoreServices/Finder.app",
+            ownApp: false
+        ))
+        XCTAssertTrue(ProcessScanner.isProtectedEntry(
+            execPath: "/bin/zsh",
+            bundlePath: nil,
+            ownApp: false
+        ))
+        XCTAssertTrue(ProcessScanner.isProtectedEntry(
+            execPath: "/Applications/WeChat.app/Contents/MacOS/WeChat",
+            bundlePath: "/Applications/WeChat.app",
+            ownApp: true
+        ))
+    }
+
     func testLiveScanIncludesSelfAsProtected() throws {
         let scanner = ProcessScanner()
         let entries = scanner.scan()
