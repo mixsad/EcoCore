@@ -837,6 +837,7 @@ public final class ModeController: ModeControlling {
             return true
         }
         if Exemptions.isCallApp(bundleIdentifier: group.bundleIdentifier) { return true }
+        if Exemptions.isInputMethod(bundlePath: group.bundlePath) { return true }
         return false
     }
 

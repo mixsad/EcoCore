@@ -137,7 +137,7 @@ open /Applications/EcoCore.app
 ```bash
 make app        # 编译 release（arm64 + x86_64 通用二进制）、组装 EcoCore.app、生成含 App + 安装说明的 dist/EcoCore-<版本>.zip
 make open       # 构建并打开 App
-make test       # 运行全部测试（61 个用例）
+make test       # 运行全部测试（62 个用例）
 make icon       # 从 Resources/AppIcon.icon 重渲染图标并生成 AppIcon.icns（无 ictool 时回退到已提交 PNG）
 make clean      # 清理 .build、EcoCore.app、dist
 ```
@@ -175,7 +175,7 @@ swift run eco-bench --help     # 功耗审计基准工具
 - `freezeWhitelistBundleIDs`：极致模式下永不冻结的 App（仍会被压到能效核）；
 - `neverDemoteBundleIDs`：两种模式下都不降级到能效核的 App（如实时音频 / 竞技游戏）。
 
-修改后重启 EcoCore 生效。终端类 App（Terminal、iTerm、Warp、kitty、Ghostty、WezTerm 等）和会议 / IM 类 App（Zoom、Teams、FaceTime、微信、QQ、飞书等）在内置名单中默认豁免冻结。
+修改后重启 EcoCore 生效。终端类 App（Terminal、iTerm、Warp、kitty、Ghostty、WezTerm 等）和会议 / IM 类 App（Zoom、Teams、FaceTime、微信、QQ、飞书等）在内置名单中默认豁免冻结；安装在 `/Library/Input Methods/` 与 `~/Library/Input Methods/` 下的第三方输入法按路径豁免冻结。
 
 ---
 
@@ -207,7 +207,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate（退出与信号处理）
 │   └── EcoBench/                  # eco-bench：A/B 交错功耗基准工具
-├── Tests/EcoCoreKitTests/         # 61 个测试（单元 + 真实系统调用集成测试）
+├── Tests/EcoCoreKitTests/         # 62 个测试（单元 + 真实系统调用集成测试）
 ├── Resources/                     # Info.plist、安装说明.txt、AppIcon.icon（Icon Composer）、AppIcon.icns、AppIcon-1024.png
 ├── docs/                          # 真机截图、DESIGN.md、AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh、make-icon.sh
@@ -216,7 +216,7 @@ EcoCore/
 
 ### 测试
 
-`swift test` 共 **61** 个用例，全部通过：
+`swift test` 共 **62** 个用例，全部通过：
 
 - **电池与功耗**：AC 供电、放电、充电、`65535` 哨兵回退、真实 IOKit 读取合理性、SMC PSTR 回退逻辑；
 - **拓扑与传感器**：P/E 索引完整性、M1 Pro 硬件断言、`host_processor_info` 每核采样、`MetricsSampler` 一致性；
@@ -236,7 +236,7 @@ EcoCore/
 
 - **单核不是硬亲和**：macOS 无公开的硬 CPU 亲和 API，极致模式是「后台冻结 + 前台 1 核 CPU 时间令牌桶」，前台 App 会被切片挂起而非固定绑在某一个核；对交互响应的影响小于对吞吐的限制。
 - **能效模式不暂停任何东西**：如果某个 App 同时多开大量线程，它们仍会在 E 核上排队执行，只是总吞吐被限制在 E 核级别。
-- **后台冻结依赖心跳**：极致模式下后台 App 按策略周期短暂醒来；如果 App 依赖严格的墙钟定时器（如自建长连接心跳、本地端口服务），请把它加入 `freezeWhitelistBundleIDs`。终端与会议 App 已内置豁免。
+- **后台冻结依赖心跳**：极致模式下后台 App 按策略周期短暂醒来；如果 App 依赖严格的墙钟定时器（如自建长连接心跳、本地端口服务），请把它加入 `freezeWhitelistBundleIDs`。终端、会议 App 与第三方输入法已内置豁免。
 - **音频精确保护**：macOS 14.4+ 只豁免真正发声的 App 组；旧系统或 CoreAudio 无法列出进程时回退为全局暂缓冻结与限速。
 - **系统保护进程不在范围内**：`launchd`、WindowServer、Finder、Dock 等由系统路径规则保护，永远不被降级或冻结。
 - **不是 Mac App Store 应用**：需要跨进程操作（`setpriority` / `kill`），不能启用 App Sandbox；ad-hoc 签名，适合自建与 GitHub 分发。若需 Developer ID 签名与公证，替换 `scripts/build_app.sh` 中的 `codesign` 参数即可。

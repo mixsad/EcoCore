@@ -137,7 +137,7 @@ Requires Xcode Command Line Tools (Swift 5.9+; re-rendering `.icon` requires Ico
 ```bash
 make app        # release build (arm64 + x86_64 universal), assemble EcoCore.app, produce dist/EcoCore-<version>.zip with the app + install guide
 make open       # build and open the app
-make test       # run all tests (61 cases)
+make test       # run all tests (62 cases)
 make icon       # re-render the icon from Resources/AppIcon.icon into AppIcon.icns (falls back to the committed PNG without ictool)
 make clean      # clean .build, EcoCore.app and dist
 ```
@@ -175,7 +175,7 @@ Create `~/.config/ecocore/config.json`:
 - `freezeWhitelistBundleIDs`: apps that are never frozen in extreme mode (they are still pushed to efficiency cores);
 - `neverDemoteBundleIDs`: apps that are never demoted to efficiency cores in either mode (for example real-time audio or competitive games).
 
-Restart EcoCore after editing. Terminal apps (Terminal, iTerm, Warp, kitty, Ghostty, WezTerm, etc.) and meeting/IM apps (Zoom, Teams, FaceTime, WeChat, QQ, Feishu, etc.) are built-in exempt from freezing.
+Restart EcoCore after editing. Terminal apps (Terminal, iTerm, Warp, kitty, Ghostty, WezTerm, etc.) and meeting/IM apps (Zoom, Teams, FaceTime, WeChat, QQ, Feishu, etc.) are built-in exempt from freezing; third-party input methods installed in `/Library/Input Methods/` or `~/Library/Input Methods/` are exempt by path.
 
 ---
 
@@ -207,7 +207,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate (quit and signal handling)
 │   └── EcoBench/                  # eco-bench: interleaved A/B power benchmark tool
-├── Tests/EcoCoreKitTests/         # 61 tests (unit + real syscall integration)
+├── Tests/EcoCoreKitTests/         # 62 tests (unit + real syscall integration)
 ├── Resources/                     # Info.plist, 安装说明.txt, AppIcon.icon (Icon Composer), AppIcon.icns, AppIcon-1024.png
 ├── docs/                          # real screenshots, DESIGN.md, AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh, make-icon.sh
@@ -216,7 +216,7 @@ EcoCore/
 
 ### Tests
 
-`swift test` runs **61** cases, all passing:
+`swift test` runs **62** cases, all passing:
 
 - **Battery and power**: AC, discharging, charging, `65535` sentinel fallback, plausible live IOKit readings, SMC PSTR fallback logic;
 - **Topology and sensors**: complete P/E index partition, M1 Pro hardware assertion, `host_processor_info` per-core sampling, `MetricsSampler` consistency;
@@ -236,7 +236,7 @@ Mode-controller unit tests inject a fake world through `EngineRuntime` and never
 
 - **Single core is not hard affinity**: macOS exposes no public hard CPU-affinity API. Extreme mode is "freeze background + one-core CPU-time token bucket on the foreground": the frontmost app is suspended in slices rather than pinned to a specific core. The impact on interactivity is smaller than the impact on throughput.
 - **Efficiency mode pauses nothing**: if an app spawns many threads at once, they still queue on the E cores, just limited to E-core throughput overall.
-- **Background freeze relies on the heartbeat**: in extreme mode background apps wake briefly on the strategy period. If an app relies on strict wall-clock timers (custom keep-alive, local port services), add it to `freezeWhitelistBundleIDs`. Terminal and meeting apps are exempt by default.
+- **Background freeze relies on the heartbeat**: in extreme mode background apps wake briefly on the strategy period. If an app relies on strict wall-clock timers (custom keep-alive, local port services), add it to `freezeWhitelistBundleIDs`. Terminal apps, meeting apps and third-party input methods are exempt by default.
 - **Precise audio protection**: macOS 14.4+ exempts only the app group actually producing audio; older systems or CoreAudio attribution failures fall back to pausing freeze and throttle globally.
 - **System processes are out of scope**: `launchd`, WindowServer, Finder, Dock and similar are protected by system-path rules and never demoted or frozen.
 - **Not a Mac App Store app**: cross-process operations (`setpriority` / `kill`) forbid App Sandbox; ad-hoc signed, suited to self-builds and GitHub distribution. For Developer ID signing and notarization, replace the `codesign` arguments in `scripts/build_app.sh`.
