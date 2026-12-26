@@ -4,6 +4,9 @@
   <a href="README.md">简体中文</a> | English
 </p>
 
+> [!WARNING]
+> Use EcoCore only under non-heavy workloads. Otherwise it will seriously degrade the experience: when efficiency cores cannot meet compute demand during heavy workloads, the system may stutter and some apps may run abnormally.
+
 > A menu-bar battery saver built for Apple Silicon Macs: push user processes onto the efficiency cores, freeze background apps when needed, and throttle the frontmost app to the equivalent of a single core. **Display refresh rate, screen brightness and power settings are never touched.**
 
 **Official website & direct download**: [EcoCore website](https://37rxhdvp0lmnr3w6j0p.traesite.cn)　·　**Latest release**: [EcoCore 1.2.0](https://github.com/mixsad/EcoCore/releases/latest)　·　[Changelog](CHANGELOG.md)

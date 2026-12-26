@@ -4,6 +4,9 @@
   简体中文 | <a href="README.en.md">English</a>
 </p>
 
+> [!WARNING]
+> 请仅于非重载状态下使用 EcoCore，否则会严重破坏使用体验，重载时能效核心无法满足算力需求时，可能会导致系统卡顿及部分应用程序运行异常。
+
 > 为 Apple Silicon Mac 打造的菜单栏续航工具：把用户进程压进能效核，必要时冻结后台并把前台限速到等效单核。**不碰刷新率、不碰屏幕亮度、不碰电源设置。**
 
 **官网与国内直链下载**：[EcoCore 官网](https://37rxhdvp0lmnr3w6j0p.traesite.cn)　·　**最新版下载**：[EcoCore 1.2.0](https://github.com/mixsad/EcoCore/releases/latest)　·　[更新说明](CHANGELOG.md)
