@@ -99,12 +99,37 @@ final class HardwareProfileTests: XCTestCase {
         }
     }
 
+    func testMemorySummaryCoversEveryMacMemoryConfiguration() {
+        let cases: [(UInt64, String)] = [
+            (8, "8 GB"), (16, "16 GB"), (18, "18 GB"), (24, "24 GB"),
+            (32, "32 GB"), (36, "36 GB"), (48, "48 GB"), (64, "64 GB"),
+            (96, "96 GB"), (128, "128 GB")
+        ]
+        for (gb, expected) in cases {
+            let profile = HardwareProfile.makeForTesting(chip: "Apple M4 Pro", p: 8, e: 4, memGB: gb)
+            XCTAssertEqual(profile.memorySummary, expected)
+            XCTAssertEqual(profile.memoryBytes, gb * 1_073_741_824)
+        }
+    }
+
+    func testHyperThreadedIntelReportsPhysicalCores() {
+        let profile = HardwareProfile.makeForTesting(
+            chip: "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz",
+            p: 16, e: 0, memGB: 16, physicalCores: 8
+        )
+        XCTAssertEqual(profile.totalCores, 16, "sampler still tracks every logical CPU")
+        XCTAssertEqual(profile.physicalCores, 8)
+        XCTAssertEqual(profile.coreSummary, "8 核")
+        XCTAssertFalse(profile.strategy.supportsEfficiencyCluster)
+    }
+
     func testLiveProfileMatchesTopology() {
         let topology = CoreTopology.current()
         let profile = HardwareProfile.current(topology: topology)
         XCTAssertEqual(profile.performanceCores, topology.performanceCores)
         XCTAssertEqual(profile.efficiencyCores, topology.efficiencyCores)
         XCTAssertEqual(profile.totalCores, topology.totalCores)
+        XCTAssertEqual(profile.physicalCores, topology.physicalCores)
         XCTAssertGreaterThan(profile.memoryBytes, 1_000_000_000)
         XCTAssertFalse(profile.osVersion.isEmpty)
         XCTAssertEqual(profile.strategy.efficiencyCores, topology.efficiencyCores)
@@ -117,7 +142,9 @@ final class HardwareProfileTests: XCTestCase {
 }
 
 extension HardwareProfile {
-    static func makeForTesting(chip: String, p: Int, e: Int, memGB: UInt64) -> HardwareProfile {
+    static func makeForTesting(
+        chip: String, p: Int, e: Int, memGB: UInt64, physicalCores: Int? = nil
+    ) -> HardwareProfile {
         let classified = classify(chipName: chip, efficiencyCores: e)
         return HardwareProfile(
             chipName: chip,
@@ -126,7 +153,8 @@ extension HardwareProfile {
             performanceCores: p,
             efficiencyCores: e,
             memoryBytes: memGB * 1_073_741_824,
-            osVersion: "macOS 27.3.1"
+            osVersion: "macOS 27.3.1",
+            physicalCores: physicalCores
         )
     }
 }

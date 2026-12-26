@@ -55,7 +55,12 @@ public final class MetricsSampler: @unchecked Sendable {
 
     public func sample() -> SystemMetrics {
         let now = Date()
-        let battery = BatteryReader.read() ?? BatterySnapshot.unknown
+        var battery = BatteryReader.read() ?? BatterySnapshot.unknown
+        // Desktops (Mac mini / Studio / Pro / iMac) have no AppleSmartBattery; still read
+        // whole-system power from AppleSMC when available so the power metric stays live.
+        if battery.powerWatts == nil, let watts = BatteryReader.systemPowerWatts() {
+            battery.powerWatts = watts
+        }
         let memory = MemoryReader.read() ?? MemorySnapshot.zero
         let cpu = cpuReader.sample(topology: topology)
         let load = Sysctl.loadAverages().one

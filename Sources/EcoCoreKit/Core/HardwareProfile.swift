@@ -172,6 +172,8 @@ public struct HardwareProfile: Sendable, Equatable {
     public let family: String
     public let tier: ChipTier
     public let totalCores: Int
+    /// Physical core count; equal to `totalCores` except on hyper-threaded Intel Macs.
+    public let physicalCores: Int
     public let performanceCores: Int
     public let efficiencyCores: Int
     public let memoryBytes: UInt64
@@ -186,12 +188,14 @@ public struct HardwareProfile: Sendable, Equatable {
         efficiencyCores: Int,
         memoryBytes: UInt64,
         osVersion: String,
+        physicalCores: Int? = nil,
         strategy: StrategyProfile? = nil
     ) {
         self.chipName = chipName
         self.family = family
         self.tier = tier
         self.totalCores = max(1, performanceCores + efficiencyCores)
+        self.physicalCores = max(1, min(self.totalCores, physicalCores ?? self.totalCores))
         self.performanceCores = max(0, performanceCores)
         self.efficiencyCores = max(0, efficiencyCores)
         self.memoryBytes = memoryBytes
@@ -247,7 +251,8 @@ public struct HardwareProfile: Sendable, Equatable {
             performanceCores: topology.performanceCores,
             efficiencyCores: topology.efficiencyCores,
             memoryBytes: memoryBytes,
-            osVersion: os
+            osVersion: os,
+            physicalCores: topology.physicalCores
         )
     }
 
@@ -256,13 +261,16 @@ public struct HardwareProfile: Sendable, Equatable {
         if efficiencyCores > 0 {
             return "\(performanceCores)P + \(efficiencyCores)E"
         }
-        return "\(performanceCores) 核"
+        return "\(physicalCores) 核"
     }
 
-    /// "32 GB"
+    /// "32 GB" (whole-GB configurations such as 8 GB Macs still read "8 GB")
     public var memorySummary: String {
         guard memoryBytes > 0 else { return "内存未知" }
         let gb = Double(memoryBytes) / 1_073_741_824.0
-        return gb >= 10 ? String(format: "%.0f GB", gb) : String(format: "%.1f GB", gb)
+        if gb >= 10 || abs(gb.rounded() - gb) < 0.05 {
+            return String(format: "%.0f GB", gb)
+        }
+        return String(format: "%.1f GB", gb)
     }
 }

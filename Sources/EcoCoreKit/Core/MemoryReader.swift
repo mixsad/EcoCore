@@ -90,7 +90,7 @@ public enum MemoryReader {
 
         let usedFraction = total > 0 ? Double(used) / Double(total) : 0
         let swapFraction = swap.total > 0 ? Double(swap.used) / Double(swap.total) : 0
-        let levelBias: Double = level >= 4 ? 0.45 : (level == 2 ? 0.2 : 0)
+        let levelBias: Double = level >= 4 ? 0.45 : (level >= 2 ? 0.2 : 0)
         let pressure = min(1, max(usedFraction * 0.75, levelBias + swapFraction * 0.3))
 
         return MemorySnapshot(

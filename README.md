@@ -76,6 +76,7 @@ EcoCore 是一个原生 SwiftUI 菜单栏应用（`LSUIElement`）。它只使�
 - 总核数 ≥ 12 时进程扫描间隔 1.5 s，否则 2.0 s；前台单核限速预算恒为 1.0 核，最大债务 800 ms。
 - 面板标题会直接显示识别结果与所选策略，例如 `Apple M1 Pro · 8P + 2E · 双核能效簇策略`。
 - 单元测试覆盖 M1（base/Pro/Max/Ultra）、M2 Pro、M3 Max、M4 Pro、M5（base/Max）、M7 Ultra、Intel 与未知芯片的识别；分类使用正则 `M[0-9]+`，因此未在测试中逐个列出的代数与档位（如 M6）也会自动归类。
+- **多性能簇与桌面机型**：读取 `hw.nperflevels` 拆分所有性能层级（第 0 层为性能核，其余层均计入能效核）；Intel 超线程按 `hw.physicalcpu` 区分物理核与逻辑线程。无内置电池的 Mac（Mac mini / Studio / Pro / iMac）自动隐藏菜单栏电量、切换为「本机状态」卡片，内存总量 / 占用与 AppleSMC `PSTR` 整机功耗照常实时读取。
 
 ---
 
@@ -207,7 +208,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate（退出与信号处理）
 │   └── EcoBench/                  # eco-bench：A/B 交错功耗基准工具
-├── Tests/EcoCoreKitTests/         # 62 个测试（单元 + 真实系统调用集成测试）
+├── Tests/EcoCoreKitTests/         # 68 个测试（单元 + 真实系统调用集成测试）
 ├── Resources/                     # Info.plist、安装说明.txt、AppIcon.icon（Icon Composer）、AppIcon.icns、AppIcon-1024.png
 ├── docs/                          # 真机截图、DESIGN.md、AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh、make-icon.sh
@@ -216,13 +217,13 @@ EcoCore/
 
 ### 测试
 
-`swift test` 共 **62** 个用例，全部通过：
+`swift test` 共 **68** 个用例，全部通过：
 
-- **电池与功耗**：AC 供电、放电、充电、`65535` 哨兵回退、真实 IOKit 读取合理性、SMC PSTR 回退逻辑；
-- **拓扑与传感器**：P/E 索引完整性、M1 Pro 硬件断言、`host_processor_info` 每核采样、`MetricsSampler` 一致性；
+- **电池与功耗**：AC 供电、放电、充电、`65535` 哨兵回退、`CurrentCapacity` 以 mAh 上报时的回退、无电池机型识别（`isAvailable`）、真实 IOKit 读取合理性、SMC PSTR 回退逻辑；
+- **拓扑与传感器**：P/E 索引完整性、多性能簇拆分（含第三能效簇与 Intel 无性能簇布局）、本机内存总量与 `physicalMemory` 一致性、M1 Pro 硬件断言、`host_processor_info` 每核采样、`MetricsSampler` 一致性；
 - **进程扫描**：嵌套 `.app` 提取、helper 归组、受保护进程过滤、自身进程保护、已后台进程识别；
 - **单核限速模型**：1 核预算内不触发、4 核超支触发、还债恢复、最大债务截断、0 时间步；
-- **硬件自适应**：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）；已测 E 核档位（2 / 4 / 6 个 E 核）的策略名、心跳与扫描参数；极致单核预算恒为 1 核；本机 profile 与拓扑一致；
+- **硬件自适应**：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）；已测 E 核档位（2 / 4 / 6 个 E 核）的策略名、心跳与扫描参数；8 GB–128 GB 各内存配置的显示格式；Intel 超线程物理核与逻辑线程区分；极致单核预算恒为 1 核；本机 profile 与拓扑一致；
 - **模式控制器（注入假运行时）**：同步关闭与残留重试、已 BG 进程跳过、快速切 off 不被旧状态覆盖、极致冻结/限速/音频精确豁免、会议前台不限速、`neverDemote` 配置；
 - **真实系统调用集成测试（`LiveRestoreTests`）**：启动真实子进程并用真实 `setpriority` / `SIGSTOP` / `SIGCONT` / `proc_pidinfo` 验证：能效模式 `pri 31→4`；极致模式后台进程 `T`、前台收到 `SIGSTOP`；关闭后立即全部恢复 `pri 31`、`SIGCONT`、0 残留；`shutdown()` 后同样全恢复；
 - **强杀恢复（`CrashRestoreTests`）**：两个先后创建的控制器共用临时记录文件模拟强杀；先落盘后降级、集合不变不写盘、pid 复用、记录损坏、无法写盘；

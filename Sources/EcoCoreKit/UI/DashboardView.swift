@@ -174,12 +174,25 @@ public struct DashboardView: View {
     private var heroSection: some View {
         let battery = model.metrics.battery
         return HStack(alignment: .center, spacing: 18) {
-            BatteryRing(
-                percentage: battery.percentage,
-                tint: ringTint,
-                symbol: batterySymbol
-            )
-            .frame(width: 118, height: 118)
+            if battery.isAvailable {
+                BatteryRing(
+                    percentage: battery.percentage,
+                    tint: ringTint,
+                    symbol: batterySymbol
+                )
+                .frame(width: 118, height: 118)
+            } else {
+                ZStack {
+                    Circle()
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 10)
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 34, weight: .medium))
+                        .foregroundStyle(EcoTheme.glow(for: model.mode))
+                }
+                .frame(width: 118, height: 118)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("无内置电池")
+            }
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(heroCaption)
@@ -207,6 +220,7 @@ public struct DashboardView: View {
 
     private var ringTint: Color {
         let battery = model.metrics.battery
+        if !battery.isAvailable { return EcoTheme.glow(for: model.mode) }
         if battery.isCharging { return EcoTheme.brandSoft }
         if battery.percentage <= 20 { return EcoTheme.amberSoft }
         return EcoTheme.glow(for: model.mode)
@@ -214,7 +228,7 @@ public struct DashboardView: View {
 
     private var batterySymbol: String {
         let battery = model.metrics.battery
-        if battery.timestamp == .distantPast { return "battery.0" }
+        if battery.timestamp == .distantPast { return "desktopcomputer" }
         if battery.isExternalPower {
             return battery.isCharging ? "bolt.fill" : "plug.fill"
         }
@@ -229,7 +243,7 @@ public struct DashboardView: View {
 
     private var heroCaption: String {
         let battery = model.metrics.battery
-        if battery.timestamp == .distantPast { return "电源信息" }
+        if !battery.isAvailable { return "本机状态" }
         if battery.isExternalPower {
             if battery.isCharging { return "充电中" }
             return battery.isFullyCharged ? "已充满" : "电源适配器"
@@ -239,7 +253,7 @@ public struct DashboardView: View {
 
     private var heroValue: String {
         let battery = model.metrics.battery
-        if battery.timestamp == .distantPast { return "未检测到电池" }
+        if !battery.isAvailable { return "外接供电" }
         if battery.isExternalPower {
             if battery.isCharging {
                 if let minutes = battery.minutesToFull { return formatDuration(minutes) }
@@ -253,7 +267,10 @@ public struct DashboardView: View {
 
     private var heroSubtitle: String {
         let battery = model.metrics.battery
-        if battery.timestamp == .distantPast { return "此 Mac 没有可读取的内置电池" }
+        if !battery.isAvailable {
+            let hw = model.metrics.hardware
+            return "无内置电池 · \(hw.memorySummary) 内存 · \(hw.physicalCores) 核"
+        }
         var parts: [String] = []
         if let health = battery.health {
             parts.append(String(format: "电池健康 %.0f%%", health * 100))
@@ -298,6 +315,9 @@ public struct DashboardView: View {
         if hw.efficiencyCores > 0 {
             return "\(hw.performanceCores)P + \(hw.efficiencyCores)E · \(hw.totalCores) 核"
         }
+        if hw.totalCores > hw.physicalCores {
+            return "\(hw.physicalCores) 核 · \(hw.totalCores) 线程"
+        }
         return "\(hw.totalCores) 核 · 无独立能效簇"
     }
 
@@ -310,15 +330,23 @@ public struct DashboardView: View {
         let totalGB = Double(memory.totalBytes) / Double(1_073_741_824)
         let memoryDetail: String
         if memory.pressureLevel >= 4 {
-            memoryDetail = "内存压力紧张"
-        } else if memory.pressureLevel == 2 {
-            memoryDetail = "内存压力偏高"
+            memoryDetail = String(format: "共 %.0f GB · 紧张", totalGB)
+        } else if memory.pressureLevel >= 2 {
+            memoryDetail = String(format: "共 %.0f GB · 偏高", totalGB)
         } else {
             memoryDetail = String(format: "共 %.0f GB", totalGB)
         }
 
         let power = model.metrics.battery.powerWatts
         let powerValue = power.map { String(format: "%.1f", $0) } ?? "—"
+        let powerDetail: String
+        if !model.metrics.battery.isAvailable {
+            powerDetail = "整机功耗"
+        } else if model.metrics.battery.isExternalPower {
+            powerDetail = "适配器输入"
+        } else {
+            powerDetail = "电池放电"
+        }
         let maxPower = max(12.0, (model.powerHistory.max() ?? 12) * 1.18)
         let modeTint: Color = model.mode == .off ? EcoTheme.slate : EcoTheme.glow(for: model.mode)
         let pressureTint: Color = pressure > 0.78 ? EcoTheme.amberSoft : modeTint
@@ -352,7 +380,7 @@ public struct DashboardView: View {
                 label: "功耗",
                 value: powerValue,
                 unit: "W",
-                detail: model.metrics.battery.isExternalPower ? "适配器输入" : "电池放电",
+                detail: powerDetail,
                 history: model.powerHistory,
                 range: 0...maxPower,
                 tint: modeTint

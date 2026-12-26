@@ -76,6 +76,7 @@ At launch, `CoreTopology` (`hw.perflevel0/1` + `cluster-type` in `IODeviceTree:/
 - Process scan interval is 1.5 s on 12+ total cores, otherwise 2.0 s; the foreground single-core budget is always 1.0 core with 800 ms maximum debt.
 - The panel header shows the detected chip and selected strategy, e.g. `Apple M1 Pro · 8P + 2E · 双核能效簇策略`.
 - Unit tests cover M1 (base/Pro/Max/Ultra), M2 Pro, M3 Max, M4 Pro, M5 (base/Max), M7 Ultra, Intel and unknown chips. Classification uses the regex `M[0-9]+`, so generations and tiers not listed individually (such as M6) are classified automatically.
+- **Multiple performance levels and desktop Macs**: `hw.nperflevels` is read so every performance level is split correctly (level 0 is performance; any further levels count as efficiency). On hyper-threaded Intel Macs, `hw.physicalcpu` separates physical cores from logical threads. Desktops without an internal battery (Mac mini / Studio / Pro / iMac) hide the menu-bar percentage, switch the hero to a "this Mac" card, and keep reading memory size, memory usage and AppleSMC `PSTR` system power in real time.
 
 ---
 
@@ -207,7 +208,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate (quit and signal handling)
 │   └── EcoBench/                  # eco-bench: interleaved A/B power benchmark tool
-├── Tests/EcoCoreKitTests/         # 62 tests (unit + real syscall integration)
+├── Tests/EcoCoreKitTests/         # 68 tests (unit + real syscall integration)
 ├── Resources/                     # Info.plist, 安装说明.txt, AppIcon.icon (Icon Composer), AppIcon.icns, AppIcon-1024.png
 ├── docs/                          # real screenshots, DESIGN.md, AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh, make-icon.sh
@@ -218,11 +219,11 @@ EcoCore/
 
 `swift test` runs **62** cases, all passing:
 
-- **Battery and power**: AC, discharging, charging, `65535` sentinel fallback, plausible live IOKit readings, SMC PSTR fallback logic;
-- **Topology and sensors**: complete P/E index partition, M1 Pro hardware assertion, `host_processor_info` per-core sampling, `MetricsSampler` consistency;
+- **Battery and power**: AC, discharging, charging, `65535` sentinel fallback, `CurrentCapacity` reported in mAh fallback, battery-less model detection (`isAvailable`), plausible live IOKit readings, SMC PSTR fallback logic;
+- **Topology and sensors**: complete P/E index partition, multi-perf-level splitting (including a third efficiency level and Intel layouts without perf levels), installed RAM matches `physicalMemory`, M1 Pro hardware assertion, `host_processor_info` per-core sampling, `MetricsSampler` consistency;
 - **Process scanning**: nested `.app` extraction, helper grouping, protected-process filtering, self protection, already-background detection;
 - **Single-core throttle model**: no trigger within a 1-core budget, trigger at 4 cores of demand, recovery after repaying debt, maximum debt clamp, zero time step;
-- **Hardware adaptation**: chip tiering (M1 base/Pro/Max/Ultra, M2 Pro, M3 Max, M4 Pro, M5 base/Max, M7 Ultra, Intel, unknown); strategy name, heartbeat and scan parameters for tested E-core tiers (2 / 4 / 6 E cores); extreme budget always 1 core; local profile matches topology;
+- **Hardware adaptation**: chip tiering (M1 base/Pro/Max/Ultra, M2 Pro, M3 Max, M4 Pro, M5 base/Max, M7 Ultra, Intel, unknown); strategy name, heartbeat and scan parameters for tested E-core tiers (2 / 4 / 6 E cores); memory display formatting for 8 GB–128 GB configurations; physical vs. logical cores on hyper-threaded Intel Macs; extreme budget always 1 core; local profile matches topology;
 - **Mode controller (injected fake runtime)**: synchronous off and residual retry, already-background processes skipped, rapid off not overwritten by stale state, extreme freeze/throttle/audio precise exemption, meeting foreground not throttled, `neverDemote` config;
 - **Real syscall integration tests (`LiveRestoreTests`)**: spawn real child processes and verify with real `setpriority` / `SIGSTOP` / `SIGCONT` / `proc_pidinfo`: efficiency mode `pri 31→4`; extreme mode background process `T`, foreground receives `SIGSTOP`; after off everything is restored to `pri 31`, `SIGCONT`, 0 residual; `shutdown()` restores everything the same way;
 - **Recovery after SIGKILL (`CrashRestoreTests`)**: two consecutive controllers sharing a temporary record file simulate the kill; record written before demotion, no rewrite while the set is unchanged, pid reuse, damaged record, unwritable record;

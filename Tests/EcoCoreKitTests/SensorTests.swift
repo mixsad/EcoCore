@@ -8,6 +8,8 @@ final class SensorTests: XCTestCase {
         XCTAssertFalse(topology.chipName.isEmpty)
         XCTAssertGreaterThanOrEqual(topology.totalCores, 1)
         XCTAssertEqual(topology.performanceCores + topology.efficiencyCores, topology.totalCores)
+        XCTAssertGreaterThanOrEqual(topology.physicalCores, 1)
+        XCTAssertLessThanOrEqual(topology.physicalCores, topology.totalCores)
         XCTAssertEqual(topology.efficiencyIndices.count, topology.efficiencyCores)
         XCTAssertEqual(topology.performanceIndices.count, topology.performanceCores)
 
@@ -19,6 +21,33 @@ final class SensorTests: XCTestCase {
             // On Apple Silicon the E cluster is enumerated first in IODeviceTree:/cpus.
             XCTAssertEqual(topology.efficiencyIndices, Array(0..<topology.efficiencyCores))
         }
+    }
+
+    func testSplitPerfLevelsCoversAllClusterLayouts() {
+        // Current Apple Silicon layouts: level 0 = performance, level 1 = efficiency.
+        let layouts: [([Int], Int, Int, Int)] = [
+            ([8, 2], 10, 8, 2),     // M1 Pro / M1 Max
+            ([10, 4], 14, 10, 4),   // M2 Pro / M4 Pro
+            ([12, 4], 16, 12, 4),   // M3 Max
+            ([6, 6], 12, 6, 6),     // M3 Pro
+            ([4, 4], 8, 4, 4),      // M2 / M3 base
+            ([8, 4, 2], 14, 8, 6),  // future chips with a third efficiency level
+            ([8], 8, 8, 0),         // symmetric CPU with a single perf level
+            ([], 16, 16, 0)         // Intel / VM without perf levels
+        ]
+        for (levels, logical, perf, eff) in layouts {
+            let split = CoreTopology.splitPerfLevels(levels, totalLogical: logical)
+            XCTAssertEqual(split.performance, perf, "levels \(levels)")
+            XCTAssertEqual(split.efficiency, eff, "levels \(levels)")
+        }
+    }
+
+    func testLiveMemoryTotalMatchesInstalledMemory() {
+        XCTAssertEqual(
+            HardwareProfile.current().memoryBytes,
+            ProcessInfo.processInfo.physicalMemory,
+            "installed RAM must come from physicalMemory on every model"
+        )
     }
 
     func testTopologyMatchesThisM1Pro() throws {
@@ -34,6 +63,7 @@ final class SensorTests: XCTestCase {
 
     func testMemoryReaderLiveValues() throws {
         let snapshot = try XCTUnwrap(MemoryReader.read())
+        XCTAssertEqual(snapshot.totalBytes, ProcessInfo.processInfo.physicalMemory)
         XCTAssertGreaterThan(snapshot.totalBytes, 1_000_000_000)
         XCTAssertLessThanOrEqual(snapshot.usedBytes, snapshot.totalBytes)
         XCTAssertGreaterThan(snapshot.usedBytes, 0)

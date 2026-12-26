@@ -204,10 +204,12 @@ EcoCore 的目标：
 
 ### 8.1 测试策略
 
-- `swift test`：**40 个 XCTest**，全部通过：
-  - `BatteryReaderTests`、`CoreThrottleModelTests`、`ProcessScannerTests`、`SensorTests`、`EcoConfigTests`（原有）；
+- `swift test`：**46 个 XCTest**，全部通过：
+  - `BatteryReaderTests`（7 个）：AC / 放电 / 充电解析、`65535` 哨兵、`CurrentCapacity` mAh 回退、无电池机型 `isAvailable`、真实 IOKit 合理性；
+  - `CoreThrottleModelTests`（7 个）；`ProcessScannerTests`（4 个）；`EcoConfigTests`（3 个）；
+  - `SensorTests`（7 个）：P/E 索引、多性能簇拆分（含第三能效簇 / Intel 布局）、本机内存总量与 `physicalMemory` 一致、M1 Pro 硬件断言、每核采样、`MetricsSampler` 一致性、内存读取；
   - `ModeControllerTests`（9 个，假运行时）：同步 off、已 BG 进程跳过、残留重试、快速切 off、极致冻结/限速/音频精确豁免/会议前台不限速/`neverDemote`、极致单核预算；
-  - `HardwareProfileTests`（6 个）：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）、各 E 核档位策略、单核预算恒为 1、本机 profile 与拓扑一致；
+  - `HardwareProfileTests`（8 个）：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）、各 E 核档位策略、8 GB–128 GB 内存显示、Intel 超线程物理核/逻辑线程区分、单核预算恒为 1、本机 profile 与拓扑一致；
   - `LiveRestoreTests`：启动真实子进程并调用真实 `setpriority` / `kill` / `proc_pidinfo` 的集成测试：能效模式全部 `pri 31→4`、极致模式后台进程 `T` 且前台收到 `SIGSTOP`、关闭后全部恢复 `pri 31` 且 0 残留、`shutdown()` 后同样全恢复。为避免机器繁忙时 BG worker 被饿死导致测试不稳定，CPU 时间使用真实读数 + 确定性增量叠加，但所有真实系统调用保留。
 - 真机恢复审计（详见 `AUDIT-REPORT.md`）：点击关闭、电源按钮退出、`SIGTERM`、极致冻结 53 个后台应用后关闭，用独立探针进程核对 `pti_priority` 与 `ps` 状态。
 

@@ -36,6 +36,10 @@ public struct BatterySnapshot: Sendable, Equatable {
     public var minutesToFull: Int?
     public var timestamp: Date
 
+    /// False for the `.unknown` snapshot used on Macs without an accessible internal battery
+    /// (Mac mini, Mac Studio, Mac Pro, iMac, and similar mains-powered models).
+    public var isAvailable: Bool { timestamp != .distantPast }
+
     public init(
         percentage: Double,
         rawCurrentCapacity: Int,
@@ -112,6 +116,11 @@ public enum BatteryReader {
         return snapshot
     }
 
+    /// Whole-system power in watts via AppleSMC `PSTR`, usable even on Macs without a battery.
+    public static func systemPowerWatts() -> Double? {
+        SMCPower.readWatts()
+    }
+
     /// Parses the IORegistry properties dictionary. Exposed for unit tests.
     public static func parse(_ props: [String: Any], timestamp: Date = Date()) -> BatterySnapshot? {
         let batteryData = props["BatteryData"] as? [String: Any] ?? [:]
@@ -133,7 +142,15 @@ public enum BatteryReader {
         let design = Int(number(batteryData, "DesignCapacity") ?? number(props, "DesignCapacity") ?? 0)
 
         var pct = number(props, "CurrentCapacity") ?? number(batteryData, "CurrentCapacity")
-        if let p = pct, p > 100 { pct = p / 100.0 }
+        if let p = pct, p > 100 {
+            // Some battery firmwares report CurrentCapacity in mAh rather than percent;
+            // prefer the raw capacity ratio, and only then fall back to the /100 heuristic.
+            if rawMax > 0, rawCurrent > 0 {
+                pct = Double(rawCurrent) / Double(rawMax) * 100
+            } else {
+                pct = p / 100.0
+            }
+        }
         if pct == nil, rawMax > 0 { pct = Double(rawCurrent) / Double(rawMax) * 100 }
         let percentage = min(100, max(0, pct ?? 0))
         let health: Double? = (design > 0 && rawMax > 0) ? Double(rawMax) / Double(design) : nil
@@ -172,7 +189,7 @@ public enum BatteryReader {
             ?? number(batteryData, "AvgTimeToEmpty")
         if external {
             if charging {
-                let fullTime = number(props, "AvgTimeToFull")
+                let fullTime = number(props, "AvgTimeToFull") ?? number(batteryData, "AvgTimeToFull")
                 if let t = fullTime, t > 0, t < 65535 { minutesToFull = Int(t) }
             }
         } else if let t = timeRemaining, t > 0, t < 65535 {

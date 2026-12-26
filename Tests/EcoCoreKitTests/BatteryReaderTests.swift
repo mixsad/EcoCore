@@ -91,6 +91,20 @@ final class BatteryReaderTests: XCTestCase {
         XCTAssertEqual(snapshot.percentage, 64, accuracy: 0.001)
     }
 
+    func testRawCapacityFirmwareFallsBackToRawRatio() throws {
+        var props = dischargeFixture
+        // Some firmwares report CurrentCapacity in mAh instead of percent.
+        props["CurrentCapacity"] = NSNumber(value: 3350)
+        let snapshot = try XCTUnwrap(BatteryReader.parse(props))
+        XCTAssertEqual(snapshot.percentage, 71, accuracy: 0.1)
+    }
+
+    func testBatteryAvailabilityFlag() throws {
+        XCTAssertFalse(BatterySnapshot.unknown.isAvailable, "desktops have no internal battery")
+        let snapshot = try XCTUnwrap(BatteryReader.parse(dischargeFixture))
+        XCTAssertTrue(snapshot.isAvailable)
+    }
+
     func testLiveBatteryReadIsSane() throws {
         guard let snapshot = BatteryReader.read() else {
             throw XCTSkip("No AppleSmartBattery on this host")

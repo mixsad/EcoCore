@@ -20,7 +20,7 @@ struct EcoCoreApp: App {
                 NSApp.terminate(nil)
             }
         } label: {
-            MenuBarLabel(mode: model.mode, percentage: model.batteryPercentage)
+            MenuBarLabel(mode: model.mode, percentage: model.batteryPercentage, hasBattery: model.hasBattery)
         }
         .menuBarExtraStyle(.window)
     }
@@ -29,16 +29,19 @@ struct EcoCoreApp: App {
 struct MenuBarLabel: View {
     let mode: EcoMode
     let percentage: Double
+    let hasBattery: Bool
 
     var body: some View {
         HStack(spacing: 3.5) {
             Image(systemName: mode.menuBarSymbol)
-            Text("\(Int(percentage.rounded()))%")
-                .font(.system(size: 12, weight: .medium))
-                .monospacedDigit()
+            if hasBattery {
+                Text("\(Int(percentage.rounded()))%")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+            }
         }
         .help("EcoCore · \(mode.title)")
-        .accessibilityLabel("EcoCore，\(mode.title)，电量 \(Int(percentage.rounded()))%")
+        .accessibilityLabel(hasBattery ? "EcoCore，\(mode.title)，电量 \(Int(percentage.rounded()))%" : "EcoCore，\(mode.title)")
     }
 }
 

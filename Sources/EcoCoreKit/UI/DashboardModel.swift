@@ -7,6 +7,7 @@ import Combine
 public final class DashboardModel: ObservableObject {
     @Published public private(set) var mode: EcoMode = .off
     @Published public private(set) var batteryPercentage: Double = 0
+    @Published public private(set) var hasBattery: Bool = false
     @Published public private(set) var metrics: SystemMetrics
     @Published public private(set) var status = EngineStatus()
     @Published public private(set) var powerHistory: [Double] = []
@@ -36,6 +37,7 @@ public final class DashboardModel: ObservableObject {
         let first = sampler.sample()
         self.metrics = first
         self.batteryPercentage = first.battery.percentage
+        self.hasBattery = first.battery.isAvailable
         seedHistories(with: first)
         self.status = controller.status
 
@@ -162,6 +164,10 @@ public final class DashboardModel: ObservableObject {
                     if self.batteryPercentage != pct {
                         self.batteryPercentage = pct
                     }
+                    let hasBattery = battery.isAvailable
+                    if self.hasBattery != hasBattery {
+                        self.hasBattery = hasBattery
+                    }
                 }
             }
         }
@@ -189,6 +195,10 @@ public final class DashboardModel: ObservableObject {
         let pct = sample.battery.percentage
         if batteryPercentage != pct {
             batteryPercentage = pct
+        }
+        let hasBattery = sample.battery.isAvailable
+        if self.hasBattery != hasBattery {
+            self.hasBattery = hasBattery
         }
         let power = sample.battery.powerWatts ?? 0
         let usedFraction = sample.memory.totalBytes > 0
