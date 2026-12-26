@@ -74,6 +74,11 @@ public struct EngineRuntime {
     public var priority: (pid_t) -> Int32?
     /// PIDs currently producing audio output (macOS 14.4+); empty when attribution is unavailable.
     public var audioActivePids: () -> Set<pid_t>
+    /// Process start time (microseconds since the epoch): with the pid, a process identity that
+    /// survives pid reuse. `nil` when unavailable.
+    public var startTime: (pid_t) -> UInt64?
+    /// Where touched processes are recorded for recovery after a SIGKILL; `nil` disables it.
+    public var recordURL: URL?
 
     public init(
         scan: @escaping () -> [ProcessEntry],
@@ -86,7 +91,9 @@ public struct EngineRuntime {
         cpuTimeNs: @escaping (pid_t) -> UInt64?,
         monotonicMs: @escaping () -> Double,
         priority: @escaping (pid_t) -> Int32? = { _ in nil },
-        audioActivePids: @escaping () -> Set<pid_t> = { [] }
+        audioActivePids: @escaping () -> Set<pid_t> = { [] },
+        startTime: @escaping (pid_t) -> UInt64? = { _ in nil },
+        recordURL: URL? = nil
     ) {
         self.scan = scan
         self.makeGroups = makeGroups
@@ -99,6 +106,8 @@ public struct EngineRuntime {
         self.monotonicMs = monotonicMs
         self.priority = priority
         self.audioActivePids = audioActivePids
+        self.startTime = startTime
+        self.recordURL = recordURL
     }
 
     public static func live() -> EngineRuntime {
@@ -117,7 +126,9 @@ public struct EngineRuntime {
             cpuTimeNs: { pid in EcoSys.cpuTimeNs(pid) },
             monotonicMs: { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0 },
             priority: { pid in EcoSys.priority(pid) },
-            audioActivePids: { AudioActivity.activeOutputPIDs() }
+            audioActivePids: { AudioActivity.activeOutputPIDs() },
+            startTime: { pid in EcoSys.startTime(pid) },
+            recordURL: RestoreRecord.defaultURL
         )
     }
 }
@@ -134,6 +145,11 @@ enum EcoSys {
     static func priority(_ pid: pid_t) -> Int32? {
         var value: Int32 = 0
         return ec_pid_priority(pid, &value) == 0 ? value : nil
+    }
+
+    static func startTime(_ pid: pid_t) -> UInt64? {
+        var ppid: pid_t = 0, start: UInt64 = 0
+        return ec_proc_origin(pid, &ppid, &start) == 0 ? start : nil
     }
 
     static func cpuTimeNs(_ pid: pid_t) -> UInt64? {
@@ -174,6 +190,10 @@ public final class ModeController: ModeControlling {
     /// Pids whose priority still needs to be verified after a restore. While non-empty the
     /// engine keeps a lightweight verification timer running and retries until clean.
     private var pendingRestoreCheck = Set<pid_t>()
+    /// Identity of every process we demoted or stopped, and what `recordURL` currently holds.
+    private var records: [pid_t: RestoreRecord] = [:]
+    private var savedRecords: [pid_t: RestoreRecord] = [:]
+    private var recordError: String?
     /// Background app groups paused in extreme mode.
     private struct FrozenGroup {
         var pids: [pid_t]
@@ -207,6 +227,7 @@ public final class ModeController: ModeControlling {
             maxDebtMs: resolved.maxDebtMs
         )
         queue.setSpecific(key: queueKey, value: true)
+        queue.sync { recoverLocked() }
     }
 
     deinit {
@@ -263,6 +284,61 @@ public final class ModeController: ModeControlling {
         } else {
             queue.sync(execute: block)
         }
+    }
+
+    // MARK: - Crash recovery
+
+    /// Undoes whatever a previous, killed instance left behind.
+    private func recoverLocked() {
+        guard let url = runtime.recordURL else { return }
+        savedRecords = RestoreRecord.load(from: url)
+        guard !savedRecords.isEmpty else { return }
+        records = savedRecords.filter { $0.key > 1 && runtime.startTime($0.key) == $0.value.startTime }
+        for (pid, record) in records {
+            runtime.signal(pid, SIGCONT)
+            if record.demotedAt != nil { clampedPids.insert(pid) }
+        }
+        _ = restoreEverythingLocked()
+        if !pendingRestoreCheck.isEmpty { startTimerLocked() }
+        publishOffStatusLocked()
+    }
+
+    /// Records processes before they are demoted or stopped. Returns the pids that may be
+    /// touched: anything that could not be recorded must be left alone.
+    private func recordLocked(_ pids: [pid_t], demoting: Bool) -> [pid_t] {
+        var ready: [pid_t] = []
+        for pid in pids {
+            if let known = records[pid], !demoting || known.demotedAt != nil {
+                ready.append(pid)
+            } else if let start = runtime.startTime(pid) {
+                records[pid] = RestoreRecord(pid: pid, startTime: start, demotedAt: demoting ? Self.nowMicros() : nil)
+                ready.append(pid)
+            } else if runtime.recordURL == nil {
+                ready.append(pid)
+            }
+        }
+        return saveRecordsLocked() ? ready : []
+    }
+
+    /// Writes the record only when the set changed.
+    private func saveRecordsLocked() -> Bool {
+        guard let url = runtime.recordURL, records != savedRecords else {
+            recordError = nil
+            return true
+        }
+        do {
+            try RestoreRecord.save(records, to: url)
+            savedRecords = records
+            recordError = nil
+            return true
+        } catch {
+            recordError = error.localizedDescription
+            return false
+        }
+    }
+
+    private static func nowMicros() -> UInt64 {
+        UInt64(Date().timeIntervalSince1970 * 1_000_000)
     }
 
     // MARK: - State transitions
@@ -333,7 +409,7 @@ public final class ModeController: ModeControlling {
             isAudioPaused: false,
             frontmostAppName: nil,
             lastUpdated: Date(),
-            lastError: nil,
+            lastError: recordError,
             lastRestoreClean: pendingRestoreCheck.isEmpty,
             residualProcessCount: pendingRestoreCheck.count
         ))
@@ -380,6 +456,13 @@ public final class ModeController: ModeControlling {
     }
 
     private func pruneDeadLocked() {
+        // Gone, or the pid now belongs to another process.
+        let stale = records.filter { runtime.startTime($0.key) != $0.value.startTime }.keys
+        for pid in stale {
+            records.removeValue(forKey: pid)
+            clampedPids.remove(pid)
+            pendingRestoreCheck.remove(pid)
+        }
         clampedPids = clampedPids.filter { runtime.alive($0) }
         originalBackgroundPids = originalBackgroundPids.filter { runtime.alive($0) }
         for id in Array(frozenGroups.keys) {
@@ -427,7 +510,7 @@ public final class ModeController: ModeControlling {
             isAudioGlobalPause: audioGlobalPause,
             frontmostAppName: frontmostName,
             lastUpdated: Date(),
-            lastError: nil,
+            lastError: recordError,
             lastRestoreClean: pendingRestoreCheck.isEmpty,
             residualProcessCount: pendingRestoreCheck.count
         ))
@@ -435,6 +518,7 @@ public final class ModeController: ModeControlling {
 
     /// Demotes every manageable process that is not already background and not already clamped.
     private func clampAllManageableLocked() {
+        var targets: [pid_t] = []
         for entry in manageableEntriesLocked() {
             let pid = entry.pid
             if clampedPids.contains(pid) || originalBackgroundPids.contains(pid) { continue }
@@ -444,9 +528,11 @@ public final class ModeController: ModeControlling {
                 originalBackgroundPids.insert(pid)
                 continue
             }
-            if runtime.setBackground(pid, true) {
-                clampedPids.insert(pid)
-            }
+            targets.append(pid)
+        }
+        for pid in recordLocked(targets, demoting: true) where runtime.setBackground(pid, true) {
+            clampedPids.insert(pid)
+            pendingRestoreCheck.remove(pid)
         }
     }
 
@@ -524,7 +610,7 @@ public final class ModeController: ModeControlling {
             if isAudioProducer(group) { continue }
 
             if var frozen = frozenGroups[group.id] {
-                let newPids = group.pids.filter { !frozen.pids.contains($0) }
+                let newPids = recordLocked(group.pids.filter { !frozen.pids.contains($0) }, demoting: false)
                 if !newPids.isEmpty {
                     for pid in newPids { runtime.signal(pid, frozen.runningPulse ? SIGCONT : SIGSTOP) }
                     frozen.pids.append(contentsOf: newPids)
@@ -540,8 +626,10 @@ public final class ModeController: ModeControlling {
                     frozenGroups[group.id] = frozen
                 }
             } else {
-                for pid in group.pids { runtime.signal(pid, SIGSTOP) }
-                frozenGroups[group.id] = FrozenGroup(pids: group.pids, runningPulse: false)
+                let pids = recordLocked(group.pids, demoting: false)
+                if pids.isEmpty { continue }
+                for pid in pids { runtime.signal(pid, SIGSTOP) }
+                frozenGroups[group.id] = FrozenGroup(pids: pids, runningPulse: false)
             }
         }
 
@@ -593,11 +681,12 @@ public final class ModeController: ModeControlling {
                     elapsedMs: elapsedMs
                 )
                 if shouldStop {
-                    isThrottling = true
-                    for pid in frontGroup.pids where !throttleStoppedPids.contains(pid) {
+                    let running = frontGroup.pids.filter { !throttleStoppedPids.contains($0) }
+                    for pid in recordLocked(running, demoting: false) {
                         runtime.signal(pid, SIGSTOP)
                         throttleStoppedPids.insert(pid)
                     }
+                    isThrottling = !throttleStoppedPids.isEmpty
                 } else {
                     releaseThrottleStopsLocked()
                 }
@@ -679,6 +768,7 @@ public final class ModeController: ModeControlling {
         }
         originalBackgroundPids.removeAll()
         pendingRestoreCheck = watch
+        records = records.filter { watch.contains($0.key) }
 
         resetThrottleStateLocked()
         lastForegroundGroupID = nil
@@ -690,15 +780,15 @@ public final class ModeController: ModeControlling {
     /// (for example because setpriority raced with a fork/exec), retries and keeps it pending.
     @discardableResult
     private func verifyRestoreLocked() -> Int {
-        guard !pendingRestoreCheck.isEmpty else { return 0 }
         for pid in Array(pendingRestoreCheck) {
-            if !runtime.alive(pid) {
-                pendingRestoreCheck.remove(pid)
+            let isReused = records[pid].map { runtime.startTime(pid) != $0.startTime } ?? false
+            if isReused || !runtime.alive(pid) {
+                settleLocked(pid)
                 continue
             }
             guard let current = runtime.priority(pid) else {
                 // Priority readback unavailable (e.g. test doubles) — cannot verify further.
-                pendingRestoreCheck.remove(pid)
+                settleLocked(pid)
                 continue
             }
             if current <= EcoSys.backgroundPriorityCeiling {
@@ -707,8 +797,17 @@ public final class ModeController: ModeControlling {
                     continue
                 }
             }
-            pendingRestoreCheck.remove(pid)
+            settleLocked(pid)
         }
+        _ = saveRecordsLocked()
         return pendingRestoreCheck.count
+    }
+
+    private func settleLocked(_ pid: pid_t) {
+        pendingRestoreCheck.remove(pid)
+        // A new mode may already hold this process again; then its record is still needed.
+        let isHeld = clampedPids.contains(pid) || throttleStoppedPids.contains(pid)
+            || frozenGroups.values.contains { $0.pids.contains(pid) }
+        if !isHeld { records.removeValue(forKey: pid) }
     }
 }
