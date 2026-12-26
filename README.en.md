@@ -6,9 +6,22 @@
 
 > A menu-bar battery saver built for Apple Silicon Macs: push user processes onto the efficiency cores, freeze background apps when needed, and throttle the frontmost app to the equivalent of a single core. **Display refresh rate, screen brightness and power settings are never touched.**
 
-**Official website & direct download**: [EcoCore website](https://37rxhdvp0lmnr3w6j0p.traesite.cn)
+**Official website & direct download**: [EcoCore website](https://37rxhdvp0lmnr3w6j0p.traesite.cn)　·　**Latest release**: [EcoCore 1.2.0](https://github.com/mixsad/EcoCore/releases/latest)　·　[Changelog](CHANGELOG.md)
+
+<p>
+  <a href="https://github.com/mixsad/EcoCore/releases/latest"><img src="https://img.shields.io/github/v/release/mixsad/EcoCore?label=release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/macOS-14%2B-lightgrey" alt="macOS 14+">
+  <img src="https://img.shields.io/badge/arch-arm64%20%7C%20x86__64-lightgrey" alt="Universal binary">
+</p>
 
 **Double your Mac's battery life.** A MacBook Pro's battery life is relatively short among mobile workstations, yet most daily work — browsing, writing, watching video, joining calls, keeping a pile of background apps open — does not need that much sustained performance. EcoCore is designed for exactly this: without sacrificing ProMotion, screen brightness or the native macOS experience, it pushes manageable compute onto the efficiency cores to optimize power draw and stretch real-world battery life as far as possible.
+
+**What's new in v1.2.0** · [full changelog](CHANGELOG.md)
+
+- Fixed process scanning covering only about a quarter of user processes; EcoCore now manages every manageable user process.
+- Automatic recovery after a force-kill; system XPC helpers and third-party input methods are protected, with **0 residual processes** after quitting.
+- More Pro / Max multi-level CPU topologies and battery-less desktop Macs are detected and handled automatically.
 
 EcoCore is a native SwiftUI menu-bar app (`LSUIElement`). It uses only public, user-space macOS scheduling interfaces (`setpriority(PRIO_DARWIN_PROCESS, …, PRIO_DARWIN_BG)`) and process signals. No root, no accessibility permissions, no kernel extension.
 
@@ -20,7 +33,7 @@ EcoCore is a native SwiftUI menu-bar app (`LSUIElement`). It uses only public, u
   <img src="docs/screenshot-dark.png" width="258" alt="Dark appearance">
 </p>
 
-<p align="center">Efficiency cores · Extreme single core · Dark appearance (screenshots from a real 1.1.0 build)</p>
+<p align="center">Efficiency cores · Extreme single core · Dark appearance (screenshots from a real device)</p>
 
 ---
 

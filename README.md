@@ -6,9 +6,22 @@
 
 > 为 Apple Silicon Mac 打造的菜单栏续航工具：把用户进程压进能效核，必要时冻结后台并把前台限速到等效单核。**不碰刷新率、不碰屏幕亮度、不碰电源设置。**
 
-**官网与国内直链下载**：[EcoCore 官网](https://37rxhdvp0lmnr3w6j0p.traesite.cn)
+**官网与国内直链下载**：[EcoCore 官网](https://37rxhdvp0lmnr3w6j0p.traesite.cn)　·　**最新版下载**：[EcoCore 1.2.0](https://github.com/mixsad/EcoCore/releases/latest)　·　[更新说明](CHANGELOG.md)
+
+<p>
+  <a href="https://github.com/mixsad/EcoCore/releases/latest"><img src="https://img.shields.io/github/v/release/mixsad/EcoCore?label=release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/macOS-14%2B-lightgrey" alt="macOS 14+">
+  <img src="https://img.shields.io/badge/arch-arm64%20%7C%20x86__64-lightgrey" alt="Universal binary">
+</p>
 
 **让你的 Mac 续航再翻一倍。** MacBook Pro 的续航在移动工作站里相对偏短，但很多人的日常——浏览网页、写文档、看视频、开会、挂着一堆后台 App——其实并不需要那么长的持续性能。EcoCore 就是为这个场景设计的：不牺牲高刷新率、屏幕亮度和系统原有体验，把可管理的计算压进能效核，极致优化功耗，极致延长实际使用时间。
+
+**v1.2.0 更新亮点**：[全部更新说明](CHANGELOG.md)
+
+- 修复进程扫描只覆盖约四分之一用户进程的问题，现在能完整接管所有可管理的用户进程。
+- 强杀后可自动恢复；保护系统 XPC helper 与第三方输入法，关闭后保持 **0 残留**。
+- 自适应更多 Pro / Max 的多性能簇拓扑，以及无内置电池的桌面 Mac。
 
 EcoCore 是一个原生 SwiftUI 菜单栏应用（`LSUIElement`）。它只使用 macOS 公开的用户态调度接口（`setpriority(PRIO_DARWIN_PROCESS, …, PRIO_DARWIN_BG)`）与进程信号，不需要 root、不需要辅助功能权限、不需要内核扩展。
 
@@ -20,7 +33,7 @@ EcoCore 是一个原生 SwiftUI 菜单栏应用（`LSUIElement`）。它只使�
   <img src="docs/screenshot-dark.png" width="258" alt="深色外观">
 </p>
 
-<p align="center">能效核心 · 极致单核 · 深色外观（界面截图来自 1.1.0 真机运行）</p>
+<p align="center">能效核心 · 极致单核 · 深色外观（界面截图来自真机运行）</p>
 
 ---
 
