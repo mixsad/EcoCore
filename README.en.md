@@ -9,7 +9,7 @@
 
 > A menu-bar battery saver built for Apple Silicon Macs: push user processes onto the efficiency cores, freeze background apps when needed, and throttle the frontmost app to the equivalent of a single core. **Display refresh rate, screen brightness and power settings are never touched.**
 
-**Official website & direct download**: [EcoCore website](https://37rxhdvp0lmnr3w6j0p.traesite.cn)　·　**Latest release**: [EcoCore 1.2.0](https://github.com/mixsad/EcoCore/releases/latest)　·　[Changelog](CHANGELOG.md)
+**Official website & direct download**: [EcoCore website](https://37rxhdvp0lmnr3w6j0p.traesite.cn)　·　**Latest release**: [EcoCore 1.2.1](https://github.com/mixsad/EcoCore/releases/latest)　·　[Changelog](CHANGELOG.md)
 
 <p>
   <a href="https://github.com/mixsad/EcoCore/releases/latest"><img src="https://img.shields.io/github/v/release/mixsad/EcoCore?label=release" alt="Latest release"></a>
@@ -20,11 +20,11 @@
 
 **Double your Mac's battery life.** A MacBook Pro's battery life is relatively short among mobile workstations, yet most daily work — browsing, writing, watching video, joining calls, keeping a pile of background apps open — does not need that much sustained performance. EcoCore is designed for exactly this: without sacrificing ProMotion, screen brightness or the native macOS experience, it pushes manageable compute onto the efficiency cores to optimize power draw and stretch real-world battery life as far as possible.
 
-**What's new in v1.2.0** · [full changelog](CHANGELOG.md)
+**What's new in v1.2.1** · [full changelog](CHANGELOG.md)
 
-- Fixed process scanning covering only about a quarter of user processes; EcoCore now manages every manageable user process.
-- Automatic recovery after a force-kill; system XPC helpers and third-party input methods are protected, with **0 residual processes** after quitting.
-- More Pro / Max multi-level CPU topologies and battery-less desktop Macs are detected and handled automatically.
+- Fixed distorted audio on Intel Macs after enabling EcoCore: apps producing audio and meeting apps now keep normal scheduling priority in both modes, and audio detection covers every output-capable device.
+- When audio cannot be attributed to a process, demotion, freezing and throttling are all paused and the status line says so.
+- From v1.2.0: full process scanning, automatic recovery after a force-kill, protection for system XPC helpers and input methods, and broader multi-level CPU and battery-less desktop support.
 
 EcoCore is a native SwiftUI menu-bar app (`LSUIElement`). It uses only public, user-space macOS scheduling interfaces (`setpriority(PRIO_DARWIN_PROCESS, …, PRIO_DARWIN_BG)`) and process signals. No root, no accessibility permissions, no kernel extension.
 
@@ -52,7 +52,7 @@ EcoCore is a native SwiftUI menu-bar app (`LSUIElement`). It uses only public, u
 
 `Extreme single core` sends `SIGSTOP` to idle background apps and wakes them with a `SIGCONT` heartbeat on a strategy-dependent period (1.2 s period / 0.15 s pulse on M1 Pro), so clicking in the Dock or switching with Spotlight can still activate them. The frontmost app's CPU time is accounted in 100 ms slices; when it exceeds the 1.0-core budget and its debt passes 0.8 s, it is briefly suspended and resumed once the debt is repaid.
 
-Audio protection uses **precise attribution** (macOS 14.4+ CoreAudio HAL): an app that is actually producing audio is never frozen, and a frontmost app that produces audio or is a meeting/call app is exempt from the single-core throttle; other background apps keep saving power. Only when attribution is unavailable (older systems or no HAL process list) does EcoCore fall back to pausing freeze and throttle globally while audio plays.
+Audio protection uses **precise attribution** (macOS 14.4+ CoreAudio HAL): app groups that are actually producing audio (helpers included) and meeting/call apps keep normal scheduling priority in both modes and are never demoted; audio producers are never frozen, and a frontmost audio producer or meeting app is exempt from the single-core throttle. Intel Macs have no efficiency cores, and `PRIO_DARWIN_BG` there drops realtime audio threads to the lowest priority and causes crackle or distorted noise, so this exemption is essential for clean playback. Only when attribution is unavailable (older systems or no HAL process list) does EcoCore fall back to pausing demotion, freeze and throttle globally while audio plays.
 
 ---
 
@@ -154,7 +154,7 @@ Requires Xcode Command Line Tools (Swift 5.9+; re-rendering `.icon` requires Ico
 ```bash
 make app        # release build (arm64 + x86_64 universal), assemble EcoCore.app, produce dist/EcoCore-<version>.zip with the app + install guide
 make open       # build and open the app
-make test       # run all tests (70 cases)
+make test       # run all tests (73 cases)
 make icon       # re-render the icon from Resources/AppIcon.icon into AppIcon.icns (falls back to the committed PNG without ictool)
 make clean      # clean .build, EcoCore.app and dist
 ```
@@ -224,7 +224,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate (quit and signal handling)
 │   └── EcoBench/                  # eco-bench: interleaved A/B power benchmark tool
-├── Tests/EcoCoreKitTests/         # 70 tests (unit + real syscall integration)
+├── Tests/EcoCoreKitTests/         # 73 tests (unit + real syscall integration)
 ├── Resources/                     # Info.plist, 安装说明.txt, AppIcon.icon (Icon Composer), AppIcon.icns, AppIcon-1024.png
 ├── docs/                          # real screenshots, DESIGN.md, AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh, make-icon.sh
@@ -233,7 +233,7 @@ EcoCore/
 
 ### Tests
 
-`swift test` runs **70** cases, all passing:
+`swift test` runs **73** cases, all passing:
 
 - **Battery and power**: AC, discharging, charging, `65535` sentinel fallback, `CurrentCapacity` reported in mAh fallback, battery-less model detection (`isAvailable`), plausible live IOKit readings, SMC PSTR fallback logic;
 - **Topology and sensors**: complete P/E index partition, multi-perf-level splitting (including a third efficiency level and Intel layouts without perf levels), installed RAM matches `physicalMemory`, M1 Pro hardware assertion, `host_processor_info` per-core sampling, `MetricsSampler` consistency;
@@ -241,7 +241,7 @@ EcoCore/
 - **C shim (`CProcTests`)**: `proc_listallpids` returns a PID count (not bytes), and a scan must cover every process;
 - **Single-core throttle model**: no trigger within a 1-core budget, trigger at 4 cores of demand, recovery after repaying debt, maximum debt clamp, zero time step;
 - **Hardware adaptation**: chip tiering (M1 base/Pro/Max/Ultra, M2 Pro, M3 Max, M4 Pro, M5 base/Max, M7 Ultra, Intel, unknown); strategy name, heartbeat and scan parameters for tested E-core tiers (2 / 4 / 6 E cores); memory display formatting for 8 GB–128 GB configurations; physical vs. logical cores on hyper-threaded Intel Macs; extreme budget always 1 core; local profile matches topology;
-- **Mode controller (injected fake runtime)**: synchronous off and residual retry, already-background processes skipped, rapid off not overwritten by stale state, extreme freeze/throttle/audio precise exemption, meeting foreground not throttled, `neverDemote` config;
+- **Mode controller (injected fake runtime)**: synchronous off and residual retry, already-background processes skipped, rapid off not overwritten by stale state, extreme freeze/throttle/audio precise exemption, meeting foreground not throttled, `neverDemote` config; audio producers and meeting apps stay normal priority, already-demoted apps are released when audio starts, unattributed audio pauses demotion and releases priorities, audio protection covers whole app groups including helpers;
 - **Real syscall integration tests (`LiveRestoreTests`)**: spawn real child processes and verify with real `setpriority` / `SIGSTOP` / `SIGCONT` / `proc_pidinfo`: efficiency mode `pri 31→4`; extreme mode background process `T`, foreground receives `SIGSTOP`; after off everything is restored to `pri 31`, `SIGCONT`, 0 residual; `shutdown()` restores everything the same way;
 - **Recovery after SIGKILL (`CrashRestoreTests`)**: two consecutive controllers sharing a temporary record file simulate the kill; record written before demotion, no rewrite while the set is unchanged, pid reuse, damaged record, unwritable record;
 - **Inherited background state (`InheritedBackgroundTests`)**: inheritance and restore with real parent/child processes, continuous fork / exec while switching off, children that background themselves, attribution boundaries.
@@ -255,14 +255,14 @@ Mode-controller unit tests inject a fake world through `EngineRuntime` and never
 - **Single core is not hard affinity**: macOS exposes no public hard CPU-affinity API. Extreme mode is "freeze background + one-core CPU-time token bucket on the foreground": the frontmost app is suspended in slices rather than pinned to a specific core. The impact on interactivity is smaller than the impact on throughput.
 - **Efficiency mode pauses nothing**: if an app spawns many threads at once, they still queue on the E cores, just limited to E-core throughput overall.
 - **Background freeze relies on the heartbeat**: in extreme mode background apps wake briefly on the strategy period. If an app relies on strict wall-clock timers (custom keep-alive, local port services), add it to `freezeWhitelistBundleIDs`. Terminal apps, meeting apps and third-party input methods are exempt by default.
-- **Precise audio protection**: macOS 14.4+ exempts only the app group actually producing audio; older systems or CoreAudio attribution failures fall back to pausing freeze and throttle globally.
+- **Precise audio protection**: macOS 14.4+ exempts only app groups actually producing audio plus meeting apps (no demotion, no freeze, no throttle); older systems or CoreAudio attribution failures fall back to pausing demotion, freeze and throttle globally. Audio detection covers every device with output streams, not only the default output.
 - **System processes are out of scope**: `launchd`, WindowServer, Finder, Dock and similar are protected by system-path rules and never demoted or frozen; system XPC helpers attributed to a user app via the responsibility API (for example `SafariPlatformSupport.Helper`) are protected too.
 - **Not a Mac App Store app**: cross-process operations (`setpriority` / `kill`) forbid App Sandbox; ad-hoc signed, suited to self-builds and GitHub distribution. For Developer ID signing and notarization, replace the `codesign` arguments in `scripts/build_app.sh`.
 - **State restoration is best-effort**: `SIGTERM`, `SIGINT`, normal quit and clicking Off all restore synchronously with read-back verification; if the app is `SIGKILL`ed or force-quit, demoted or frozen processes stay that way until EcoCore is reopened, which restores them automatically.
 - **Processes that put themselves in the background cannot be restored from outside**: a child started with, say, `taskpolicy -b` from a demoted process owns its background flag, and an external `setpriority(…, 0)` cannot clear it. After switching off it stays in the residual count until it exits (checked every 5 seconds).
 - **Other users' processes cannot be restored**: root processes started from a demoted terminal (`login` in a new tab, `sudo` commands) inherit the background state too, but without root EcoCore can neither restore nor verify them, so they are not part of the residual count; they stay at background priority until they exit. User shells started through `login` are restored normally.
 - **Children whose parent has exited may not be attributable**: if the parent exits (ppid becomes 1) before a scan has seen the child, EcoCore cannot tell whether the background state came from itself. It treats the child as originally background: not restored and not counted as residual. Attribution compares start times on the system clock, so children born while a mode is on may be treated the same way if the clock is set back.
-- **Intel Macs**: `CoreTopology` identifies a symmetric CPU (no E cores); Efficiency cores still applies background QoS but brings no P/E migration gain.
+- **Intel Macs**: `CoreTopology` identifies a symmetric CPU (no E cores); Efficiency cores still applies background QoS but brings no P/E migration gain. Because `PRIO_DARWIN_BG` lowers realtime audio threads on Intel, apps currently producing audio and meeting apps keep normal priority and are not demoted.
 - **Power source**: on macOS 27, `PowerTelemetryData` freezes for unentitled processes, so EcoCore reads whole-system watts in real time from the root-free AppleSMC `PSTR` key and falls back to IOKit telemetry. Availability on Intel or future macOS versions has not been verified on device.
 - **Battery-life numbers**: the battery-life figures in this README and the audit report are light-load model extrapolations (not measured), clearly labeled as such; real battery life varies with workload, screen brightness and battery state.
 

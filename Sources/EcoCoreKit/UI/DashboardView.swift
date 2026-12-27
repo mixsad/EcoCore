@@ -148,14 +148,22 @@ public struct DashboardView: View {
             }
             return "已恢复系统默认调度 · 0 残留进程"
         case .efficiency:
-            guard synced, status.managedProcessCount > 0 else { return "正在接管进程…" }
+            guard synced else { return "正在接管进程…" }
+            if status.isAudioGlobalPause { return "检测到音频播放 · 已暂缓降级" }
+            if status.isAudioPaused {
+                if status.managedProcessCount > 0 {
+                    return "已接管 \(status.managedProcessCount) 个进程 · 音频应用保持正常调度"
+                }
+                return "正在播放音频 · 音频应用保持正常调度"
+            }
+            guard status.managedProcessCount > 0 else { return "正在接管进程…" }
             if model.metrics.hardware.strategy.supportsEfficiencyCluster {
                 return "已接管 \(status.managedProcessCount) 个进程 · 全部运行在能效核心"
             }
             return "已接管 \(status.managedProcessCount) 个进程 · 已降为后台 QoS"
         case .extreme:
             guard synced else { return "正在接管进程…" }
-            if status.isAudioGlobalPause { return "检测到音频播放 · 已暂缓冻结与限速" }
+            if status.isAudioGlobalPause { return "检测到音频播放 · 已暂缓降级、冻结与限速" }
             if status.isAudioPaused {
                 if status.frozenGroupCount > 0 {
                     return "已冻结 \(status.frozenGroupCount) 个后台应用 · 音频/会议前台不限速"

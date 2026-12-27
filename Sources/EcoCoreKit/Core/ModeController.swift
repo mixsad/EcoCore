@@ -562,11 +562,63 @@ public final class ModeController: ModeControlling {
         ))
     }
 
+    /// PIDs that must keep normal scheduling priority while a mode is active: every process in
+    /// an app group currently producing audio, every call/meeting app, and any never-demote app.
+    ///
+    /// On Intel Macs `PRIO_DARWIN_BG` only lowers QoS — there are no efficiency cores to absorb
+    /// the drop — and a demoted realtime audio producer underruns, which is heard as crackle or
+    /// distorted noise. Protecting these apps from demotion keeps playback clean on every model.
+    private func protectedFromDemotionLocked(audioPids: Set<pid_t>) -> Set<pid_t> {
+        var protected = audioPids
+        let excluded = neverDemote
+        for entry in cachedEntries {
+            guard let id = entry.bundleIdentifier else { continue }
+            if excluded.contains(id) || Exemptions.isCallApp(bundleIdentifier: id) {
+                protected.insert(entry.pid)
+            }
+        }
+        for group in cachedGroups {
+            let isExcluded = group.bundleIdentifier.map {
+                excluded.contains($0) || Exemptions.isCallApp(bundleIdentifier: $0)
+            } ?? false
+            if isExcluded || !audioPids.isDisjoint(with: group.pids) {
+                protected.formUnion(group.pids)
+            }
+        }
+        return protected
+    }
+
+    /// Restores normal priority for already-clamped processes that just became protected (for
+    /// example an app that started playing audio). Keeps the demotion record for crash recovery
+    /// and retries on the next tick if `setpriority(…, 0)` has not taken effect yet.
+    private func releaseClampsLocked(_ pids: Set<pid_t>) {
+        let targets = clampedPids.intersection(pids)
+        guard !targets.isEmpty else { return }
+        var released = Set<pid_t>()
+        for pid in targets {
+            _ = runtime.setBackground(pid, false)
+            if let demotedAt = records[pid]?.demotedAt {
+                restoredParents[pid] = demotedAt...max(demotedAt, Self.nowMicros())
+            }
+            if let current = runtime.priority(pid), current <= EcoSys.backgroundPriorityCeiling {
+                continue
+            }
+            if var record = records[pid] {
+                record.demotedAt = nil
+                records[pid] = record
+            }
+            released.insert(pid)
+        }
+        clampedPids.subtract(released)
+        if !released.isEmpty { _ = saveRecordsLocked() }
+    }
+
     /// Demotes every manageable process that is not already background and not already clamped.
-    private func clampAllManageableLocked() {
+    private func clampAllManageableLocked(protecting protected: Set<pid_t> = []) {
         var targets: [pid_t] = []
         for entry in manageableEntriesLocked() {
             let pid = entry.pid
+            if protected.contains(pid) { continue }
             if clampedPids.contains(pid) || originalBackgroundPids.contains(pid) { continue }
             if let current = runtime.priority(pid), current <= EcoSys.backgroundPriorityCeiling {
                 // Already at background priority before EcoCore touched it — leave it alone so
@@ -654,17 +706,39 @@ public final class ModeController: ModeControlling {
     // MARK: - Mode 1: efficiency cores only
 
     private func applyEfficiencyLocked() {
-        clampAllManageableLocked()
-        publishStatusLocked(frontmostName: nil, isThrottling: false, audioPaused: false)
+        let audio = runtime.audioActive()
+        let audioPids = audio ? runtime.audioActivePids() : []
+        let preciseAudio = audio && !audioPids.isEmpty
+        audioActive = audio
+
+        if audio && !preciseAudio {
+            // No per-process attribution: keep every priority untouched while audio plays so a
+            // realtime audio producer can never be left at background QoS (especially on Intel).
+            releaseClampsLocked(clampedPids)
+            publishStatusLocked(
+                frontmostName: nil,
+                isThrottling: false,
+                audioPaused: true,
+                audioGlobalPause: true
+            )
+            return
+        }
+
+        let protected = protectedFromDemotionLocked(audioPids: audioPids)
+        releaseClampsLocked(protected)
+        clampAllManageableLocked(protecting: protected)
+        publishStatusLocked(
+            frontmostName: nil,
+            isThrottling: false,
+            audioPaused: audio,
+            audioGlobalPause: false
+        )
     }
 
     // MARK: - Mode 2: extreme (freeze background + throttle foreground to one core)
 
     private func applyExtremeLocked() {
-        // 1. Everything manageable runs on the efficiency cluster.
-        clampAllManageableLocked()
-
-        // 2. Resolve the frontmost app first. While our own panel is frontmost, keep the previous app.
+        // 1. Resolve the frontmost app first. While our own panel is frontmost, keep the previous app.
         var front = runtime.frontmost()
         if let candidate = front, candidate.pid == selfPID, let previous = lastFrontmost {
             front = previous
@@ -672,11 +746,11 @@ public final class ModeController: ModeControlling {
         if let front { lastFrontmost = front }
         let frontGroup = resolveFrontGroupLocked(front)
 
-        // 3. Audio handling.
+        // 2. Audio handling.
         //    Precise mode (macOS 14.4+ HAL process objects): only the app(s) actually producing
-        //    audio are protected from freezing, and only an audio-producing / call foreground is
-        //    exempt from the one-core throttle. Everything else keeps saving power.
-        //    Fallback (no attribution): pause freezing and throttling entirely while audio plays.
+        //    audio are protected from demotion and freezing, and only an audio-producing / call
+        //    foreground is exempt from the one-core throttle. Everything else keeps saving power.
+        //    Fallback (no attribution): pause demotion, freezing and throttling while audio plays.
         let audio = runtime.audioActive()
         let audioPids = audio ? runtime.audioActivePids() : []
         let preciseAudio = audio && !audioPids.isEmpty
@@ -685,6 +759,7 @@ public final class ModeController: ModeControlling {
         if audio && !preciseAudio {
             releaseAllFrozenLocked()
             releaseThrottleStopsLocked()
+            releaseClampsLocked(clampedPids)
             resetThrottleStateLocked()
             lastForegroundGroupID = nil
             publishStatusLocked(
@@ -695,6 +770,12 @@ public final class ModeController: ModeControlling {
             )
             return
         }
+
+        // 3. Everything manageable runs on the efficiency cluster, except realtime audio
+        //    producers and call/meeting apps, which keep normal priority so playback stays clean.
+        let protected = protectedFromDemotionLocked(audioPids: audioPids)
+        releaseClampsLocked(protected)
+        clampAllManageableLocked(protecting: protected)
 
         // 4. Unfreeze the frontmost group immediately.
         if let frontGroup, let frozen = frozenGroups.removeValue(forKey: frontGroup.id) {

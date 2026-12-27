@@ -9,7 +9,7 @@
 
 > 为 Apple Silicon Mac 打造的菜单栏续航工具：把用户进程压进能效核，必要时冻结后台并把前台限速到等效单核。**不碰刷新率、不碰屏幕亮度、不碰电源设置。**
 
-**官网与国内直链下载**：[EcoCore 官网](https://37rxhdvp0lmnr3w6j0p.traesite.cn)　·　**最新版下载**：[EcoCore 1.2.0](https://github.com/mixsad/EcoCore/releases/latest)　·　[更新说明](CHANGELOG.md)
+**官网与国内直链下载**：[EcoCore 官网](https://37rxhdvp0lmnr3w6j0p.traesite.cn)　·　**最新版下载**：[EcoCore 1.2.1](https://github.com/mixsad/EcoCore/releases/latest)　·　[更新说明](CHANGELOG.md)
 
 <p>
   <a href="https://github.com/mixsad/EcoCore/releases/latest"><img src="https://img.shields.io/github/v/release/mixsad/EcoCore?label=release" alt="Latest release"></a>
@@ -20,11 +20,11 @@
 
 **让你的 Mac 续航再翻一倍。** MacBook Pro 的续航在移动工作站里相对偏短，但很多人的日常——浏览网页、写文档、看视频、开会、挂着一堆后台 App——其实并不需要那么长的持续性能。EcoCore 就是为这个场景设计的：不牺牲高刷新率、屏幕亮度和系统原有体验，把可管理的计算压进能效核，极致优化功耗，极致延长实际使用时间。
 
-**v1.2.0 更新亮点**：[全部更新说明](CHANGELOG.md)
+**v1.2.1 更新亮点**：[全部更新说明](CHANGELOG.md)
 
-- 修复进程扫描只覆盖约四分之一用户进程的问题，现在能完整接管所有可管理的用户进程。
-- 强杀后可自动恢复；保护系统 XPC helper 与第三方输入法，关闭后保持 **0 残留**。
-- 自适应更多 Pro / Max 的多性能簇拓扑，以及无内置电池的桌面 Mac。
+- 修复 Intel Mac 开启后播放音乐出现杂音的问题：正在发声的 App 组与会议 App 在两种模式下都保持正常调度优先级，不再被降级；音频设备检测覆盖全部输出设备。
+- 无法归因音频进程时全局暂缓降级、冻结与限速，并在状态行提示。
+- v1.2.0 内容：完整进程扫描、强杀恢复、系统 XPC helper 与输入法保护、多性能簇与无电池桌面 Mac 适配。
 
 EcoCore 是一个原生 SwiftUI 菜单栏应用（`LSUIElement`）。它只使用 macOS 公开的用户态调度接口（`setpriority(PRIO_DARWIN_PROCESS, …, PRIO_DARWIN_BG)`）与进程信号，不需要 root、不需要辅助功能权限、不需要内核扩展。
 
@@ -52,7 +52,7 @@ EcoCore 是一个原生 SwiftUI 菜单栏应用（`LSUIElement`）。它只使�
 
 `极致单核` 模式在后台 App 空闲时将其 `SIGSTOP`，按策略周期（M1 Pro 为每 1.2 秒 0.15 秒）发送 `SIGCONT` 心跳，保证 Dock 点击、Spotlight 切换仍能把它激活；前台 App 按 100 ms 切片核算 CPU 时间，超过 1.0 核预算且欠债 > 0.8 秒时短暂挂起，债务还清后恢复。
 
-音频保护是**精确归因**的（macOS 14.4+ CoreAudio HAL）：正在输出音频的 App 不会被冻结，前台如果是音频产生者或会议/通话类 App 则不受单核限速；其他后台 App 继续省电。无法归因时（旧系统或没有 HAL 进程列表）才回退为「检测到音频就全局暂缓冻结与限速」。
+音频保护是**精确归因**的（macOS 14.4+ CoreAudio HAL）：正在输出音频的 App 组（含 helper）与会议/通话类 App 在两种模式下都保持正常调度优先级，不会被降级；音频产生者不会被冻结，前台是音频产生者或会议 App 时也不受单核限速。Intel Mac 没有能效核，`PRIO_DARWIN_BG` 会把实时音频线程压到最低优先级并导致爆音，这一豁免对播放质量至关重要。无法归因时（旧系统或没有 HAL 进程列表）回退为全局暂缓降级、冻结与限速。
 
 ---
 
@@ -154,7 +154,7 @@ open /Applications/EcoCore.app
 ```bash
 make app        # 编译 release（arm64 + x86_64 通用二进制）、组装 EcoCore.app、生成含 App + 安装说明的 dist/EcoCore-<版本>.zip
 make open       # 构建并打开 App
-make test       # 运行全部测试（70 个用例）
+make test       # 运行全部测试（73 个用例）
 make icon       # 从 Resources/AppIcon.icon 重渲染图标并生成 AppIcon.icns（无 ictool 时回退到已提交 PNG）
 make clean      # 清理 .build、EcoCore.app、dist
 ```
@@ -224,7 +224,7 @@ EcoCore/
 │   │       ├── DashboardView.swift, DashboardModel.swift
 │   ├── EcoCoreApp/                # @main MenuBarExtra + AppDelegate（退出与信号处理）
 │   └── EcoBench/                  # eco-bench：A/B 交错功耗基准工具
-├── Tests/EcoCoreKitTests/         # 70 个测试（单元 + 真实系统调用集成测试）
+├── Tests/EcoCoreKitTests/         # 73 个测试（单元 + 真实系统调用集成测试）
 ├── Resources/                     # Info.plist、安装说明.txt、AppIcon.icon（Icon Composer）、AppIcon.icns、AppIcon-1024.png
 ├── docs/                          # 真机截图、DESIGN.md、AUDIT-REPORT.md
 ├── scripts/                       # build_app.sh、make-icon.sh
@@ -233,7 +233,7 @@ EcoCore/
 
 ### 测试
 
-`swift test` 共 **70** 个用例，全部通过：
+`swift test` 共 **73** 个用例，全部通过：
 
 - **电池与功耗**：AC 供电、放电、充电、`65535` 哨兵回退、`CurrentCapacity` 以 mAh 上报时的回退、无电池机型识别（`isAvailable`）、真实 IOKit 读取合理性、SMC PSTR 回退逻辑；
 - **拓扑与传感器**：P/E 索引完整性、多性能簇拆分（含第三能效簇与 Intel 无性能簇布局）、本机内存总量与 `physicalMemory` 一致性、M1 Pro 硬件断言、`host_processor_info` 每核采样、`MetricsSampler` 一致性；
@@ -241,7 +241,7 @@ EcoCore/
 - **C 中间层（`CProcTests`）**：`proc_listallpids` 返回值是 PID 数量而非字节数，扫描必须覆盖全部进程；
 - **单核限速模型**：1 核预算内不触发、4 核超支触发、还债恢复、最大债务截断、0 时间步；
 - **硬件自适应**：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）；已测 E 核档位（2 / 4 / 6 个 E 核）的策略名、心跳与扫描参数；8 GB–128 GB 各内存配置的显示格式；Intel 超线程物理核与逻辑线程区分；极致单核预算恒为 1 核；本机 profile 与拓扑一致；
-- **模式控制器（注入假运行时）**：同步关闭与残留重试、已 BG 进程跳过、快速切 off 不被旧状态覆盖、极致冻结/限速/音频精确豁免、会议前台不限速、`neverDemote` 配置；
+- **模式控制器（注入假运行时）**：同步关闭与残留重试、已 BG 进程跳过、快速切 off 不被旧状态覆盖、极致冻结/限速/音频精确豁免、会议前台不限速、`neverDemote` 配置；音频产生者与会议 App 不降级、音频切换时释放已降级进程、无归因音频全局暂缓并释放优先级、helper 归组的音频保护；
 - **真实系统调用集成测试（`LiveRestoreTests`）**：启动真实子进程并用真实 `setpriority` / `SIGSTOP` / `SIGCONT` / `proc_pidinfo` 验证：能效模式 `pri 31→4`；极致模式后台进程 `T`、前台收到 `SIGSTOP`；关闭后立即全部恢复 `pri 31`、`SIGCONT`、0 残留；`shutdown()` 后同样全恢复；
 - **强杀恢复（`CrashRestoreTests`）**：两个先后创建的控制器共用临时记录文件模拟强杀；先落盘后降级、集合不变不写盘、pid 复用、记录损坏、无法写盘；
 - **后台状态继承（`InheritedBackgroundTests`）**：真实父子进程的继承与恢复、关闭瞬间持续 fork / exec、自行进入后台的子进程、归因边界。
@@ -255,14 +255,14 @@ EcoCore/
 - **单核不是硬亲和**：macOS 无公开的硬 CPU 亲和 API，极致模式是「后台冻结 + 前台 1 核 CPU 时间令牌桶」，前台 App 会被切片挂起而非固定绑在某一个核；对交互响应的影响小于对吞吐的限制。
 - **能效模式不暂停任何东西**：如果某个 App 同时多开大量线程，它们仍会在 E 核上排队执行，只是总吞吐被限制在 E 核级别。
 - **后台冻结依赖心跳**：极致模式下后台 App 按策略周期短暂醒来；如果 App 依赖严格的墙钟定时器（如自建长连接心跳、本地端口服务），请把它加入 `freezeWhitelistBundleIDs`。终端、会议 App 与第三方输入法已内置豁免。
-- **音频精确保护**：macOS 14.4+ 只豁免真正发声的 App 组；旧系统或 CoreAudio 无法列出进程时回退为全局暂缓冻结与限速。
+- **音频精确保护**：macOS 14.4+ 只豁免真正发声的 App 组与会议 App（含不降级、不冻结、不限速）；旧系统或 CoreAudio 无法列出进程时回退为全局暂缓降级、冻结与限速。音频检测覆盖全部有输出流的设备，而非只看默认输出设备。
 - **系统保护进程不在范围内**：`launchd`、WindowServer、Finder、Dock 等由系统路径规则保护，永远不被降级或冻结；通过 responsibility API 归属到用户 App 的系统 XPC helper（如 `SafariPlatformSupport.Helper`）同样保护。
 - **不是 Mac App Store 应用**：需要跨进程操作（`setpriority` / `kill`），不能启用 App Sandbox；ad-hoc 签名，适合自建与 GitHub 分发。若需 Developer ID 签名与公证，替换 `scripts/build_app.sh` 中的 `codesign` 参数即可。
 - **状态恢复是尽力而为**：`SIGTERM`、`SIGINT`、正常退出、点击关闭都有同步恢复与回读核验；如果 App 被 `SIGKILL` 或强杀，之前被降级或冻结的进程会保持原状，直到重新打开 EcoCore 时自动恢复。
 - **自行进入后台的进程无法从外部恢复**：在被降级的进程里用 `taskpolicy -b` 等方式启动的子进程，其后台标志属于进程自身，外部 `setpriority(…, 0)` 清除不了；关闭后它会一直计入残留数，直到该进程退出（每 5 秒检查一次）。
 - **其他用户的进程无法恢复**：被降级的终端启动的 root 进程（新标签页的 `login`、`sudo` 命令）同样会继承后台状态，但 EcoCore 没有 root 权限，既不能恢复也不能核验它们，因此不计入残留数；它们会保持后台优先级直到退出。经由 `login` 启动的用户 shell 可以正常恢复。
 - **父进程已退出的子进程可能无法归因**：如果子进程在被扫描到之前父进程就已退出（ppid 变为 1），EcoCore 无法判断其后台状态是否来自自己，会按「原本就在后台」处理，不恢复也不计入残留。归因依赖系统时钟比较启动时间，若模式运行期间系统时间被回拨，期间新生的子进程也可能被这样处理。
-- **Intel Mac**：`CoreTopology` 会识别为对称核心（无 E 核）；「能效核心」模式仍会施加后台 QoS，但不会带来 P/E 核迁移收益。
+- **Intel Mac**：`CoreTopology` 会识别为对称核心（无 E 核）；「能效核心」模式仍会施加后台 QoS，但不会带来 P/E 核迁移收益。由于 `PRIO_DARWIN_BG` 在 Intel 上会压低实时音频线程，正在发声的 App 与会议 App 会保持正常优先级，不被降级。
 - **功耗来源**：macOS 27 上未授权进程的 `PowerTelemetryData` 会冻结，EcoCore 改用无 root 的 AppleSMC `PSTR` 实时整机瓦数；不可用时回退到 IOKit 遥测。Intel 或未来 macOS 的 PSTR 可用性未实机验证。
 - **续航口径**：README 与审计报告中的续航数字为轻载场景模型外推（非实测），已明确标注；实际续航会随负载强度、屏幕亮度与电池状态变化。
 

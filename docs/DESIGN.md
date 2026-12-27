@@ -1,6 +1,6 @@
 # EcoCore 设计文档
 
-本文记录 EcoCore 1.2.0 的技术调研结论、硬件自适应策略、调度算法、恢复不变量、Liquid Glass UI 规格与测试/发布流程，供二次开发与 GitHub 贡献者参考。实测数据见 [`AUDIT-REPORT.md`](AUDIT-REPORT.md)。
+本文记录 EcoCore 1.2.1 的技术调研结论、硬件自适应策略、调度算法、恢复不变量、Liquid Glass UI 规格与测试/发布流程，供二次开发与 GitHub 贡献者参考。实测数据见 [`AUDIT-REPORT.md`](AUDIT-REPORT.md)。
 
 ## 1. 背景与目标
 
@@ -121,22 +121,23 @@ EcoCore 的目标：
 
 每个 tick：
 
-1. 遍历可管理进程（剔除 `neverDemoteBundleIDs`）；
-2. 对尚未降级且原本不是后台优先级的 pid 调用 `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)`，成功则记入 `clampedPids`；
-3. 发布 `managedProcessCount`。
+1. 先做音频检测：无音频时保护集为空；有精确归因时保护集 = 正在发声的 App 组（含 helper）+ 会议/通话类 App + `neverDemoteBundleIDs`；有音频但无法归因时全局暂缓降级（并释放已有降级），直接返回；
+2. 对保护集中此前已被降级的 pid 立即 `setpriority(…, 0)` 恢复优先级；
+3. 遍历其余可管理进程：对尚未降级且原本不是后台优先级的 pid 调用 `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)`，成功则记入 `clampedPids`；
+4. 发布 `managedProcessCount` 与音频状态。
 
-不做任何 `SIGSTOP`，不改变 App 的前台状态与响应能力。
+不做任何 `SIGSTOP`，不改变 App 的前台状态与响应能力。Intel Mac 没有能效核，`PRIO_DARWIN_BG` 会把实时音频线程压到最低优先级并导致爆音，因此正在发声的 App 全天候保持正常优先级。
 
 ### 5.4 模式 2：极致单核
 
 每个 tick 按顺序执行：
 
-1. **能效带**：与模式 1 相同的全量降级（新出现的进程也在此补齐）；
-2. **前台解析**：`FrontmostTracker` 快照 → 匹配 `cachedGroups`；若前台是 EcoCore 自身面板，沿用上一次的非 EcoCore 前台 App，避免点开面板的瞬间把原 App 冻结；
-3. **音频精确归因**（macOS 14.4+ HAL process objects）：
-   - `audioActive && !audioPids.isEmpty`：只保护真正输出音频的 App 组不被冻结；前台若属于该组或属于会议/通话类 App，则不受单核限速；其他后台 App 继续冻结，维持省电；
-   - `audioActive && audioPids.isEmpty`（无法归因，旧系统或无 HAL 进程列表）：回退为全局暂缓冻结与限速，`isAudioGlobalPause = true`，状态行提示「检测到音频播放 · 已暂缓冻结与限速」；
+1. **前台解析**：`FrontmostTracker` 快照 → 匹配 `cachedGroups`；若前台是 EcoCore 自身面板，沿用上一次的非 EcoCore 前台 App，避免点开面板的瞬间把原 App 冻结；
+2. **音频精确归因**（macOS 14.4+ HAL process objects）：
+   - `audioActive && !audioPids.isEmpty`：只保护真正输出音频的 App 组不被降级、冻结；前台若属于该组或属于会议/通话类 App，则不受单核限速；其他后台 App 继续冻结，维持省电；
+   - `audioActive && audioPids.isEmpty`（无法归因，旧系统或无 HAL 进程列表）：回退为全局暂缓降级、冻结与限速（并释放已有降级 / 冻结 / 限速），`isAudioGlobalPause = true`，状态行提示「检测到音频播放 · 已暂缓降级、冻结与限速」；
    - 没有音频时正常执行冻结与限速。
+3. **能效带**：与模式 1 相同的全量降级（新出现的进程也在此补齐），但正在输出音频的 App 组与会议/通话类 App 不降级；若它们此前已被降级，本 tick 立即恢复优先级，哪怕音频是在模式开启后才开始播放的；
 4. **立即解冻前台组**；
 5. **前台切换时清零**令牌桶状态与限速挂起集合；
 6. **后台冻结**：对所有 `isApplication == true` 且非前台、非豁免、非音频产生者的组发送 `SIGSTOP`；已冻结的组按策略心跳脉冲运行（`pulseEvery = heartbeatPeriod / tick`，`pulseTicks = heartbeatPulse / tick`）；新出现的 pid 按当前脉冲状态追加 `SIGSTOP` 或 `SIGCONT`；
@@ -166,6 +167,7 @@ EcoCore 的目标：
 4. **恢复残留**：fork/exec 竞争或 `setpriority` 与进程状态变化竞争可能留下后台优先级；新增 `pendingRestoreCheck` + 回读核验重试 + 已后台进程不碰。
 5. **音频保护过宽**：旧实现一旦检测到音频就全局暂停冻结与限速；改为精确归因到真正发声的 App 组，旧系统才回退全局暂缓。
 6. **UI 状态竞态**：快速连点（能效→极致→关闭）时旧的异步状态回填可能覆盖新选择；`DashboardModel` 用单调 `switchGeneration` 丢弃过期回调。
+7. **Intel Mac 开启后播放音乐出现杂音**：Intel 没有能效核，`PRIO_DARWIN_BG` 直接把实时音频线程压到最低优先级，音频回调错过截止时间产生爆音/杂音；同时原先的音频检测只看默认输出设备，切到非默认设备会漏判。现已让正在发声的 App 组（含 helper）与会议/通话类 App 在两种模式下都不降级、不冻结、不限速，音频开始后立即释放它们已有的降级；音频检测遍历全部有输出流的设备；无法归因音频时全局暂缓降级、冻结与限速。
 
 ## 6. 传感器与指标
 
@@ -176,7 +178,7 @@ EcoCore 的目标：
 | 内存 | `host_statistics64(HOST_VM_INFO64)` + `sysctl kern.memorystatus_*` + `vm.swapusage` | used = app + wired + compressed；压力 0–1 由已用占比、内核压力等级、swap 占比合成 |
 | 每核占用 | `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` | 两次采样差分；E 核索引来自 `CoreTopology` |
 | CPU 压力 | 每次采样计算 `overall`、`loadNorm = min(1, load1 / ncpu)`，取 `max(overall, 0.65 × overall + 0.35 × loadNorm)`，裁剪到 0–1 | 见 `MetricsSampler.swift` |
-| 音频活动 | CoreAudio 默认输出设备 `DeviceIsRunningSomewhere`；macOS 14.4+ HAL `ProcessObjectList` | 无需权限 |
+| 音频活动 | CoreAudio 遍历全部有输出流的设备 `DeviceIsRunningSomewhere`（含非默认输出设备，失败回退默认设备）；macOS 14.4+ HAL `ProcessObjectList` | 无需权限 |
 
 ## 7. UI 规格（Liquid Glass）
 
@@ -204,12 +206,12 @@ EcoCore 的目标：
 
 ### 8.1 测试策略
 
-- `swift test`：**70 个 XCTest**，全部通过：
+- `swift test`：**73 个 XCTest**，全部通过：
   - `BatteryReaderTests`（7 个）：AC / 放电 / 充电解析、`65535` 哨兵、`CurrentCapacity` mAh 回退、无电池机型 `isAvailable`、真实 IOKit 合理性；
   - `CoreThrottleModelTests`（7 个）；`EcoConfigTests`（3 个）；
   - `SensorTests`（7 个）：P/E 索引、多性能簇拆分（含第三能效簇 / Intel 布局）、本机内存总量与 `physicalMemory` 一致、M1 Pro 硬件断言、每核采样、`MetricsSampler` 一致性、内存读取；
   - `ProcessScannerTests`（5 个）：嵌套 `.app` 提取、helper 归组、受保护进程过滤、系统 XPC helper 保护规则、真实扫描包含自身；`CProcTests`（1 个）：`ec_list_pids` 返回 PID 数量而非字节数，扫描覆盖全部进程；
-  - `ModeControllerTests`（10 个，假运行时）：同步 off、已 BG 进程跳过、残留重试、快速切 off、极致冻结/限速/音频精确豁免/会议前台不限速/`neverDemote`、极致单核预算；
+  - `ModeControllerTests`（13 个，假运行时）：同步 off、已 BG 进程跳过、残留重试、快速切 off、极致冻结/限速/音频精确豁免/会议前台不限速/`neverDemote`、极致单核预算；音频产生者与会议 App 不降级、音频切换时释放已有降级、无归因音频全局暂缓并释放优先级、helper 归组的音频保护；
   - `HardwareProfileTests`（8 个）：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）、各 E 核档位策略、8 GB–128 GB 内存显示、Intel 超线程物理核/逻辑线程区分、单核预算恒为 1、本机 profile 与拓扑一致；
   - `CrashRestoreTests`（8 个）与 `InheritedBackgroundTests`（13 个）：强杀恢复记录（pid + 启动时间）、继承后台状态的子进程识别与恢复、第三方输入法冻结保护、自行进入后台的残留边界；
   - `LiveRestoreTests`：启动真实子进程并调用真实 `setpriority` / `kill` / `proc_pidinfo` 的集成测试：能效模式全部 `pri 31→4`、极致模式后台进程 `T` 且前台收到 `SIGSTOP`、关闭后全部恢复 `pri 31` 且 0 残留、`shutdown()` 后同样全恢复。为避免机器繁忙时 BG worker 被饿死导致测试不稳定，CPU 时间使用真实读数 + 确定性增量叠加，但所有真实系统调用保留。
@@ -223,7 +225,7 @@ EcoCore 的目标：
 
 ## 9. 构建与发布
 
-- `scripts/build_app.sh [debug|release]`：`swift build --arch arm64 --arch x86_64` 生成通用二进制 → 从 `Resources/Info.plist` 读取版本 → 组装 `.app`（`Info.plist`、`AppIcon.icns`）→ `codesign --force --deep --sign -` → 校验签名 → 打包 `dist/EcoCore-<版本>/`（`EcoCore.app` + `安装说明.txt`）为 `dist/EcoCore-<版本>.zip`。当前版本 **1.2.0 (120)**，产物 `dist/EcoCore-1.2.0.zip`。
+- `scripts/build_app.sh [debug|release]`：`swift build --arch arm64 --arch x86_64` 生成通用二进制 → 从 `Resources/Info.plist` 读取版本 → 组装 `.app`（`Info.plist`、`AppIcon.icns`）→ `codesign --force --deep --sign -` → 校验签名 → 打包 `dist/EcoCore-<版本>/`（`EcoCore.app` + `安装说明.txt`）为 `dist/EcoCore-<版本>.zip`。当前版本 **1.2.1 (121)**，产物 `dist/EcoCore-1.2.1.zip`。
 - `scripts/make-icon.sh`：检测 Xcode 27 的 `ictool` 重渲染 `AppIcon-1024.png`（失败或不存在时保留已提交 PNG）→ 生成 16–1024 全尺寸 iconset → `iconutil -c icns`。
 - `.github/workflows/build.yml`：`macos-latest` runner 上 `swift test` → `./scripts/build_app.sh release` → `codesign --verify` / plist / 通用架构 / 压缩包布局校验（App + 安装说明）→ 上传 `dist/EcoCore-*.zip` artifact。
 - `.gitignore` 排除 `.build/`、`EcoCore.app/`、`dist/`、`.swiftpm/` 等构建产物；提交源码、`AppIcon.icon`、图标 PNG/ICNS、真机截图与文档。
@@ -233,7 +235,7 @@ EcoCore 的目标：
 
 - macOS 无公开的硬 CPU 亲和 API，极致单核是「后台冻结 + 前台 1 核 CPU 时间令牌桶」，不是把进程永久固定到某个物理核。
 - `SIGKILL` 无法被捕获，恢复依赖下次启动时读取 `restore-record.json`、按 pid + 启动时间核验后先恢复再重新接管；正常退出、点击关闭与 `SIGTERM`/`SIGINT` 均同步恢复并写回 `off`。
-- 音频精确归因依赖 macOS 14.4+ HAL process object list；更老系统回退全局暂缓。
+- 音频精确归因依赖 macOS 14.4+ HAL process object list；更老系统回退全局暂缓降级、冻结与限速。音频应用与会议应用在两种模式下都保持正常优先级，会带来少量额外功耗，但避免 Intel 机型上的实时音频爆音。
 - 分发签名：当前使用本地 ad-hoc 签名，没有 Apple Developer ID，无法做 Apple 公证；从浏览器下载的 App 会带 quarantine 标记。发布包内 `安装说明.txt` 指引用户在首次打开前执行 `xattr -dr com.apple.quarantine /Applications/EcoCore.app` 移除隔离标记，从而避免“Apple 无法验证”弹窗；要彻底免除此步骤，需要 Developer ID Application 证书 + `notarytool` 公证。
 - 续航数字为轻载场景模型外推（非实测），已明确标注；实际续航会随负载强度、屏幕亮度与电池状态变化。
 - 后续可扩展：按 App 粒度的独立策略编辑器、面板内 60 秒功耗曲线、`SMAppService` 登录项、Developer ID 签名与公证流水线。

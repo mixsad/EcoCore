@@ -394,6 +394,7 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertTrue(controller.status.isAudioGlobalPause, "without per-process attribution the engine pauses globally")
         XCTAssertEqual(controller.status.frozenGroupCount, 0)
         XCTAssertFalse(controller.status.isThrottling)
+        XCTAssertTrue(world.demotedPids.isEmpty, "global audio pause also clears background priorities")
         XCTAssertEqual(world.signals(for: 300).last, SIGCONT, "throttled front app must resume for audio")
         XCTAssertEqual(world.signals(for: 400).last, SIGCONT, "frozen background app must resume for audio")
 
@@ -439,11 +440,13 @@ final class ModeControllerTests: XCTestCase {
         let controller = ModeController(runtime: world.makeRuntime(), config: EcoConfig(), tickInterval: 0.02, strategy: fastStrategy())
         defer { controller.shutdown() }
 
-        // Background Music app is producing audio. Only Music is protected; Back + Other still freeze.
+        // Background Music app is producing audio. Music keeps normal priority and is never
+        // frozen; Front, Back and Other are still demoted, and Back + Other freeze.
         world.setAudio(true, pids: [610])
         controller.setMode(.extreme)
         XCTAssertTrue(waitUntil { controller.status.mode == .extreme && controller.status.frozenGroupCount == 2 })
-        XCTAssertEqual(world.demotedPids, [310, 410, 610, 710])
+        XCTAssertEqual(world.demotedPids, [310, 410, 710], "the audio producer must stay at normal priority")
+        XCTAssertFalse(world.isBackgroundPriority(610))
         XCTAssertFalse(world.signals(for: 610).contains(SIGSTOP), "audio producer must not be frozen")
         XCTAssertTrue(world.signals(for: 410).contains(SIGSTOP))
         XCTAssertTrue(world.signals(for: 710).contains(SIGSTOP))
@@ -455,19 +458,26 @@ final class ModeControllerTests: XCTestCase {
         world.setCPUTime(310, ns: 1_080_000_000)
         XCTAssertTrue(waitUntil { controller.status.isThrottling })
 
-        // Audio moves to the frontmost app: it becomes protected and is resumed; Music is frozen now.
+        // Audio moves to the frontmost app: it becomes protected, gets its priority back and is
+        // resumed; Music is no longer an audio producer and becomes demotable and freezable.
         world.setAudio(true, pids: [310])
-        XCTAssertTrue(waitUntil { controller.status.isAudioPaused && !controller.status.isThrottling })
-        XCTAssertEqual(controller.status.frozenGroupCount, 3)
+        XCTAssertTrue(waitUntil {
+            controller.status.isAudioPaused && !controller.status.isThrottling && controller.status.frozenGroupCount == 3
+        })
         XCTAssertEqual(world.signals(for: 310).last, SIGCONT)
+        XCTAssertFalse(world.isBackgroundPriority(310), "new audio producer must be released from background QoS")
+        XCTAssertTrue(world.isBackgroundPriority(610), "Music is no longer an audio producer and can be demoted")
         XCTAssertTrue(world.signals(for: 610).contains(SIGSTOP), "Music is no longer an audio producer and becomes freezable")
 
-        // Audio stops → frontmost gets throttled again.
+        // Audio stops → frontmost gets demoted and throttled again.
         world.setAudio(false)
-        XCTAssertTrue(waitUntil { !controller.status.isAudioPaused && controller.status.frozenGroupCount == 3 })
+        XCTAssertTrue(waitUntil {
+            !controller.status.isAudioPaused && controller.status.frozenGroupCount == 3 && controller.status.managedProcessCount == 4
+        })
         world.advance(ms: 20)
         world.setCPUTime(310, ns: 1_160_000_000)
         XCTAssertTrue(waitUntil { controller.status.isThrottling })
+        XCTAssertTrue(world.isBackgroundPriority(310))
 
         controller.setMode(.off)
         XCTAssertEqual(controller.status.mode, .off)
@@ -498,6 +508,8 @@ final class ModeControllerTests: XCTestCase {
 
         controller.setMode(.extreme)
         XCTAssertTrue(waitUntil { controller.status.mode == .extreme && controller.status.frozenGroupCount == 1 })
+        XCTAssertEqual(world.demotedPids, [901], "meeting apps keep normal priority; only background apps are demoted")
+        XCTAssertFalse(world.isBackgroundPriority(900))
         for i in 1...8 {
             world.advance(ms: 20)
             world.setCPUTime(900, ns: 1_000_000_000 + UInt64(i) * 80_000_000)
@@ -506,6 +518,124 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertFalse(world.signals(for: 900).contains(SIGSTOP), "meeting app must not be throttled")
         XCTAssertFalse(controller.status.isThrottling)
         XCTAssertTrue(world.signals(for: 901).contains(SIGSTOP), "background apps still freeze during a call")
+    }
+
+    func testEfficiencyModeProtectsAudioProducersAndCallApps() {
+        let world = FakeWorld()
+        let music = makeEntry(pid: 600, name: "Music", bundlePath: "/Applications/Music.app", bundleID: "com.apple.Music")
+        let zoom = makeEntry(pid: 601, name: "zoom.us", bundlePath: "/Applications/zoom.us.app", bundleID: "us.zoom.xos")
+        let other = makeEntry(pid: 602, name: "Other", bundlePath: "/Applications/Other.app", bundleID: "com.test.other")
+        world.configure(
+            entries: [music, zoom, other],
+            groups: [
+                makeGroup("/Applications/Music.app", id: "com.apple.Music", name: "Music", pids: [600]),
+                makeGroup("/Applications/zoom.us.app", id: "us.zoom.xos", name: "zoom.us", pids: [601]),
+                makeGroup("/Applications/Other.app", id: "com.test.other", name: "Other", pids: [602])
+            ],
+            frontmost: nil,
+            alive: [600, 601, 602]
+        )
+        let controller = ModeController(runtime: world.makeRuntime(), config: EcoConfig(), tickInterval: 0.02, strategy: fastStrategy())
+        defer { controller.shutdown() }
+
+        // Music is playing audio; Zoom is a call app; only Other should be demoted.
+        world.setAudio(true, pids: [600])
+        controller.setMode(.efficiency)
+        XCTAssertTrue(waitUntil { controller.status.mode == .efficiency && controller.status.managedProcessCount == 1 })
+        XCTAssertEqual(world.demotedPids, [602])
+        XCTAssertFalse(world.isBackgroundPriority(600), "audio producer must keep normal priority in efficiency mode")
+        XCTAssertFalse(world.isBackgroundPriority(601), "call apps must keep normal priority")
+        XCTAssertTrue(world.isBackgroundPriority(602))
+        XCTAssertTrue(controller.status.isAudioPaused)
+        XCTAssertFalse(controller.status.isAudioGlobalPause)
+
+        // Audio moves to another app: Music is demoted, Other gets its priority back.
+        world.setAudio(true, pids: [602])
+        XCTAssertTrue(waitUntil {
+            controller.status.managedProcessCount == 1 && world.isBackgroundPriority(600) && !world.isBackgroundPriority(602)
+        })
+        XCTAssertEqual(world.demotedPids, [600])
+
+        // Audio stops: Music and Other are both demoted; Zoom stays protected as a call app.
+        world.setAudio(false)
+        XCTAssertTrue(waitUntil { controller.status.managedProcessCount == 2 && world.isBackgroundPriority(602) })
+        XCTAssertEqual(world.demotedPids, [600, 602])
+        XCTAssertFalse(controller.status.isAudioPaused)
+
+        controller.setMode(.off)
+        XCTAssertTrue(world.demotedPids.isEmpty)
+        XCTAssertTrue(controller.status.lastRestoreClean)
+    }
+
+    func testUnattributedAudioPausesDemotionAndReleasesPriorities() {
+        let world = FakeWorld()
+        let alpha = makeEntry(pid: 620, name: "Alpha", bundlePath: "/Applications/Alpha.app", bundleID: "com.test.alpha")
+        let beta = makeEntry(pid: 621, name: "Beta", bundlePath: "/Applications/Beta.app", bundleID: "com.test.beta")
+        world.configure(
+            entries: [alpha, beta],
+            groups: [
+                makeGroup("/Applications/Alpha.app", id: "com.test.alpha", name: "Alpha", pids: [620]),
+                makeGroup("/Applications/Beta.app", id: "com.test.beta", name: "Beta", pids: [621])
+            ],
+            frontmost: nil,
+            alive: [620, 621]
+        )
+        let controller = ModeController(runtime: world.makeRuntime(), config: EcoConfig(), tickInterval: 0.02, strategy: fastStrategy())
+        defer { controller.shutdown() }
+
+        // Audio already active without per-process attribution (older macOS / HAL without process
+        // objects): nothing may be demoted while sound is playing.
+        world.setAudio(true)
+        controller.setMode(.efficiency)
+        XCTAssertTrue(waitUntil { controller.status.mode == .efficiency && controller.status.isAudioGlobalPause })
+        XCTAssertTrue(world.demotedPids.isEmpty)
+        XCTAssertEqual(controller.status.managedProcessCount, 0)
+        XCTAssertFalse(world.isBackgroundPriority(620))
+        XCTAssertFalse(world.isBackgroundPriority(621))
+
+        // Audio stops: normal demotion resumes.
+        world.setAudio(false)
+        XCTAssertTrue(waitUntil { !controller.status.isAudioGlobalPause && controller.status.managedProcessCount == 2 })
+        XCTAssertEqual(world.demotedPids, [620, 621])
+
+        // Audio starts mid-run without attribution: already demoted processes are released.
+        world.setAudio(true)
+        XCTAssertTrue(waitUntil { controller.status.isAudioGlobalPause && controller.status.managedProcessCount == 0 })
+        XCTAssertTrue(world.demotedPids.isEmpty)
+        XCTAssertFalse(world.isBackgroundPriority(620))
+        XCTAssertFalse(world.isBackgroundPriority(621))
+
+        controller.setMode(.off)
+        XCTAssertTrue(controller.status.lastRestoreClean)
+        XCTAssertTrue(world.demotedPids.isEmpty)
+    }
+
+    func testAudioProtectionCoversWholeAppGroupIncludingHelpers() {
+        let world = FakeWorld()
+        let path = "/Applications/Chat.app"
+        let main = makeEntry(pid: 630, name: "Chat", bundlePath: path, bundleID: "com.test.chat")
+        let helper = makeEntry(pid: 631, name: "Chat Helper", bundlePath: path, bundleID: "com.test.chat.helper")
+        let other = makeEntry(pid: 632, name: "Other", bundlePath: "/Applications/Other.app", bundleID: "com.test.other")
+        world.configure(
+            entries: [main, helper, other],
+            groups: [
+                makeGroup(path, id: "com.test.chat", name: "Chat", pids: [630, 631]),
+                makeGroup("/Applications/Other.app", id: "com.test.other", name: "Other", pids: [632])
+            ],
+            frontmost: nil,
+            alive: [630, 631, 632]
+        )
+        // The HAL reports the helper PID as the audio producer; the main process belongs to the same app.
+        world.setAudio(true, pids: [631])
+        let controller = ModeController(runtime: world.makeRuntime(), config: EcoConfig(), tickInterval: 0.02, strategy: fastStrategy())
+        defer { controller.shutdown() }
+
+        controller.setMode(.efficiency)
+        XCTAssertTrue(waitUntil { controller.status.mode == .efficiency && controller.status.managedProcessCount == 1 })
+        XCTAssertEqual(world.demotedPids, [632])
+        XCTAssertFalse(world.isBackgroundPriority(630), "main app of the audio group stays normal")
+        XCTAssertFalse(world.isBackgroundPriority(631))
+        controller.setMode(.off)
     }
 
     func testInputMethodsAreNeverFrozenButStillDemoted() {
