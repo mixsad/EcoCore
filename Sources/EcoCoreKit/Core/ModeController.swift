@@ -72,7 +72,8 @@ public struct EngineRuntime {
     /// `PRIO_DARWIN_BG`. Used to avoid touching processes that were already background and to
     /// verify that restore really happened. `nil` when unavailable.
     public var priority: (pid_t) -> Int32?
-    /// PIDs currently producing audio output (macOS 14.4+); empty when attribution is unavailable.
+    /// PIDs currently producing audio output or capturing microphone input (macOS 14.4+);
+    /// empty when attribution is unavailable.
     public var audioActivePids: () -> Set<pid_t>
     /// Process start time (microseconds since the epoch): with the pid, a process identity that
     /// survives pid reuse. `nil` when unavailable.
@@ -124,14 +125,14 @@ public struct EngineRuntime {
             // Lock-protected snapshot updated on the main thread. The engine never blocks on the
             // main thread, so synchronous off/shutdown can never deadlock against a live tick.
             frontmost: { FrontmostTracker.shared.snapshot },
-            audioActive: { AudioActivity.isOutputActive() },
+            audioActive: { AudioActivity.isAnyIOActive() },
             setBackground: { pid, background in EcoSys.setBackground(pid, background: background) },
             signal: { pid, signal in _ = kill(pid, signal) },
             alive: { pid in ec_is_alive(pid) == 1 },
             cpuTimeNs: { pid in EcoSys.cpuTimeNs(pid) },
             monotonicMs: { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0 },
             priority: { pid in EcoSys.priority(pid) },
-            audioActivePids: { AudioActivity.activeOutputPIDs() },
+            audioActivePids: { AudioActivity.activeIOPIDs() },
             startTime: { pid in EcoSys.startTime(pid) },
             parent: { pid in EcoSys.parent(pid) },
             recordURL: RestoreRecord.defaultURL
@@ -190,6 +191,8 @@ public final class ModeController: ModeControlling {
     }
 
     private var timer: DispatchSourceTimer?
+    /// Actual timer period for the current mode (see `timerInterval(for:)`).
+    private var activeInterval: TimeInterval
     /// Retries are exhausted; only waiting for the remaining processes to exit.
     private var isTimerSlow = false
     private var currentMode: EcoMode = .off
@@ -242,6 +245,7 @@ public final class ModeController: ModeControlling {
         self.runtime = runtime
         self.config = config
         self.tickInterval = max(0.01, tickInterval)
+        self.activeInterval = max(0.01, tickInterval)
         let resolved = strategy ?? HardwareProfile.current().strategy
         self.strategy = resolved
         self.throttleModel = CoreThrottleModel(
@@ -405,15 +409,35 @@ public final class ModeController: ModeControlling {
         }
     }
 
+    /// Extreme mode needs 100 ms granularity for the foreground token bucket. Efficiency mode
+    /// only applies background priorities on scan cadence, so ticking at 10 Hz there was pure
+    /// wakeup/polling overhead (including a ~1.4 ms CoreAudio device query per tick). Run it at
+    /// roughly 1 Hz instead: the first tick happens synchronously in `transitionLocked`, so
+    /// switching modes still applies immediately, and rescans still follow `strategy.scanInterval`.
+    private func timerInterval(for mode: EcoMode) -> TimeInterval {
+        switch mode {
+        case .extreme:
+            return tickInterval
+        case .efficiency:
+            return max(tickInterval, min(strategy.scanInterval, 1.0))
+        case .off:
+            // Post-restore late sweeps and verification run at normal tick cadence; once retries
+            // are exhausted `slow: true` switches to a much slower verification timer.
+            return tickInterval
+        }
+    }
+
     private func startTimerLocked(slow: Bool = false) {
         stopTimerLocked()
         isTimerSlow = slow
-        let interval = slow ? tickInterval * 50 : tickInterval
+        activeInterval = slow ? tickInterval * 50 : timerInterval(for: currentMode)
+        let interval = activeInterval
+        let leewayMs = interval >= 0.5 ? 50 : 5
         let source = DispatchSource.makeTimerSource(queue: queue)
         source.schedule(
             deadline: .now() + interval,
             repeating: interval,
-            leeway: .milliseconds(5)
+            leeway: .milliseconds(leewayMs)
         )
         source.setEventHandler { [weak self] in
             self?.tickLocked()
@@ -477,8 +501,8 @@ public final class ModeController: ModeControlling {
         }
         tickIndex += 1
 
-        let scanEvery = max(1, Int((strategy.scanInterval / tickInterval).rounded()))
-        if tickIndex == 1 || tickIndex % scanEvery == 1 || cachedEntries.isEmpty {
+        let scanEvery = max(1, Int((strategy.scanInterval / activeInterval).rounded()))
+        if tickIndex == 1 || (tickIndex - 1) % scanEvery == 0 || cachedEntries.isEmpty {
             let entries = scanOwnedLocked()
             cachedEntries = entries
             cachedGroups = runtime.makeGroups(entries.filter { !$0.isProtected })
@@ -562,26 +586,60 @@ public final class ModeController: ModeControlling {
         ))
     }
 
-    /// PIDs that must keep normal scheduling priority while a mode is active: every process in
-    /// an app group currently producing audio, every call/meeting app, and any never-demote app.
+    /// PIDs that must keep normal scheduling priority while a mode is active.
     ///
-    /// On Intel Macs `PRIO_DARWIN_BG` only lowers QoS — there are no efficiency cores to absorb
-    /// the drop — and a demoted realtime audio producer underruns, which is heard as crackle or
-    /// distorted noise. Protecting these apps from demotion keeps playback clean on every model.
-    private func protectedFromDemotionLocked(audioPids: Set<pid_t>) -> Set<pid_t> {
-        var protected = audioPids
+    /// - `neverDemoteBundleIDs` always keeps its whole app group at normal priority.
+    /// - Input methods keep normal priority so typing never lags behind background load.
+    /// - On machines without an efficiency cluster (Intel / VMs), `PRIO_DARWIN_BG` only lowers
+    ///   QoS with no E cores to absorb the drop: realtime audio producers and call/meeting apps
+    ///   keep normal priority so playback and calls never crackle.
+    /// - On Apple Silicon with E cores, background media apps are demoted like any other app
+    ///   (they simply run on E cores). Only apps that are actually in a call right now, and a
+    ///   frontmost app that is playing audio/video, keep normal priority so calls, screen
+    ///   sharing and video playback never drop frames; idle chat/meeting windows no longer
+    ///   escape power saving.
+    private func protectedFromDemotionLocked(
+        audioPids: Set<pid_t>,
+        frontGroup: AppGroup?
+    ) -> Set<pid_t> {
+        let hasEfficiencyCluster = strategy.supportsEfficiencyCluster
         let excluded = neverDemote
+        let frontPids = Set(frontGroup?.pids ?? [])
+        var protected = Set<pid_t>()
+
+        func shouldProtect(
+            id: String?,
+            bundlePath: String?,
+            pids: [pid_t],
+            producesAudio: Bool
+        ) -> Bool {
+            if let id, excluded.contains(id) { return true }
+            if Exemptions.isInputMethod(bundlePath: bundlePath) { return true }
+            let isCall = Exemptions.isCallApp(bundleIdentifier: id)
+            if !hasEfficiencyCluster && isCall { return true }
+            guard producesAudio else { return false }
+            if !hasEfficiencyCluster || isCall { return true }
+            // Frontmost audio/video playback stays at normal priority so rendering never stutters.
+            return pids.contains { frontPids.contains($0) }
+        }
+
         for entry in cachedEntries {
-            guard let id = entry.bundleIdentifier else { continue }
-            if excluded.contains(id) || Exemptions.isCallApp(bundleIdentifier: id) {
+            if shouldProtect(
+                id: entry.bundleIdentifier,
+                bundlePath: entry.bundlePath,
+                pids: [entry.pid],
+                producesAudio: audioPids.contains(entry.pid)
+            ) {
                 protected.insert(entry.pid)
             }
         }
         for group in cachedGroups {
-            let isExcluded = group.bundleIdentifier.map {
-                excluded.contains($0) || Exemptions.isCallApp(bundleIdentifier: $0)
-            } ?? false
-            if isExcluded || !audioPids.isDisjoint(with: group.pids) {
+            if shouldProtect(
+                id: group.bundleIdentifier,
+                bundlePath: group.bundlePath,
+                pids: group.pids,
+                producesAudio: !audioPids.isDisjoint(with: group.pids)
+            ) {
                 protected.formUnion(group.pids)
             }
         }
@@ -724,13 +782,14 @@ public final class ModeController: ModeControlling {
             return
         }
 
-        let protected = protectedFromDemotionLocked(audioPids: audioPids)
+        let frontGroup = resolveFrontmostLocked().group
+        let protected = protectedFromDemotionLocked(audioPids: audioPids, frontGroup: frontGroup)
         releaseClampsLocked(protected)
         clampAllManageableLocked(protecting: protected)
         publishStatusLocked(
             frontmostName: nil,
             isThrottling: false,
-            audioPaused: audio,
+            audioPaused: audio && !protected.isEmpty,
             audioGlobalPause: false
         )
     }
@@ -739,17 +798,15 @@ public final class ModeController: ModeControlling {
 
     private func applyExtremeLocked() {
         // 1. Resolve the frontmost app first. While our own panel is frontmost, keep the previous app.
-        var front = runtime.frontmost()
-        if let candidate = front, candidate.pid == selfPID, let previous = lastFrontmost {
-            front = previous
-        }
-        if let front { lastFrontmost = front }
-        let frontGroup = resolveFrontGroupLocked(front)
+        let frontInfo = resolveFrontmostLocked()
+        let front = frontInfo.app
+        let frontGroup = frontInfo.group
 
         // 2. Audio handling.
-        //    Precise mode (macOS 14.4+ HAL process objects): only the app(s) actually producing
-        //    audio are protected from demotion and freezing, and only an audio-producing / call
-        //    foreground is exempt from the one-core throttle. Everything else keeps saving power.
+        //    Precise mode (macOS 14.4+ HAL process objects): app groups actually producing audio
+        //    output or microphone input are protected from freezing, and an audio-producing / call
+        //    foreground is exempt from the one-core throttle. Demotion depends on the machine (see
+        //    `protectedFromDemotionLocked`).
         //    Fallback (no attribution): pause demotion, freezing and throttling while audio plays.
         let audio = runtime.audioActive()
         let audioPids = audio ? runtime.audioActivePids() : []
@@ -771,9 +828,10 @@ public final class ModeController: ModeControlling {
             return
         }
 
-        // 3. Everything manageable runs on the efficiency cluster, except realtime audio
-        //    producers and call/meeting apps, which keep normal priority so playback stays clean.
-        let protected = protectedFromDemotionLocked(audioPids: audioPids)
+        // 3. Everything manageable runs on the efficiency cluster, except the protection set
+        //    (never-demote apps, input methods, Intel realtime audio, active calls and frontmost
+        //    audio/video playback on Apple Silicon).
+        let protected = protectedFromDemotionLocked(audioPids: audioPids, frontGroup: frontGroup)
         releaseClampsLocked(protected)
         clampAllManageableLocked(protecting: protected)
 
@@ -791,8 +849,8 @@ public final class ModeController: ModeControlling {
         }
 
         // 6. Freeze background app groups with a heartbeat pulse so they can still activate.
-        let pulseEvery = max(1, Int((strategy.heartbeatPeriod / tickInterval).rounded()))
-        let pulseTicks = max(1, Int((strategy.heartbeatPulse / tickInterval).rounded()))
+        let pulseEvery = max(1, Int((strategy.heartbeatPeriod / activeInterval).rounded()))
+        let pulseTicks = max(1, Int((strategy.heartbeatPulse / activeInterval).rounded()))
         let pulsing = tickIndex % pulseEvery < pulseTicks
         let whitelist = Set(config.freezeWhitelistBundleIDs)
 
@@ -842,17 +900,14 @@ public final class ModeController: ModeControlling {
         }
 
         // 8. Throttle the frontmost group to one CPU core's worth of CPU time.
-        //    Audio-producing foreground apps and call apps are never throttled.
+        //    Audio/microphone-producing foreground apps (which covers active calls) are never
+        //    throttled; idle meeting windows are throttled like any other app.
         let nowMs = runtime.monotonicMs()
         let elapsedMs = lastTickMs.map { max(0, nowMs - $0) } ?? 0
         lastTickMs = nowMs
         var isThrottling = false
         let frontProducesAudio = preciseAudio && frontGroup.map { isAudioProducer($0) } ?? false
-        let frontIsCallApp: Bool = {
-            guard let id = frontGroup?.bundleIdentifier else { return false }
-            return Exemptions.isCallApp(bundleIdentifier: id)
-        }()
-        let frontProtected = frontProducesAudio || frontIsCallApp
+        let frontProtected = frontProducesAudio
 
         if frontProtected {
             lastCPUTime = [:]
@@ -912,12 +967,23 @@ public final class ModeController: ModeControlling {
         return cachedGroups.first { $0.pids.contains(front.pid) }
     }
 
+    /// Resolves the real foreground app (ignoring EcoCore's own panel) and its app group.
+    private func resolveFrontmostLocked() -> (app: FrontmostApp?, group: AppGroup?) {
+        var front = runtime.frontmost()
+        if let candidate = front, candidate.pid == selfPID, let previous = lastFrontmost {
+            front = previous
+        }
+        if let front { lastFrontmost = front }
+        return (front, resolveFrontGroupLocked(front))
+    }
+
     private func isExemptFromFreeze(_ group: AppGroup, whitelist: Set<String>) -> Bool {
         if let id = group.bundleIdentifier, whitelist.contains(id) { return true }
         if Exemptions.isTerminal(bundleIdentifier: group.bundleIdentifier, displayName: group.displayName) {
             return true
         }
-        if Exemptions.isCallApp(bundleIdentifier: group.bundleIdentifier) { return true }
+        // Call/meeting apps are no longer exempt statically: they are protected while audio or
+        // microphone IO is active (`isAudioProducer`) and managed normally when merely idle.
         if Exemptions.isInputMethod(bundlePath: group.bundlePath) { return true }
         return false
     }

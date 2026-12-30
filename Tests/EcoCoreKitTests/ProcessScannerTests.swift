@@ -105,6 +105,39 @@ final class ProcessScannerTests: XCTestCase {
         ))
     }
 
+    func testAppBundledXPCServiceHelpersAreProtected() {
+        // Safari's SandboxBroker lives inside Safari.app, so it bypassed the old
+        // system-bundle check even though it naturally returns to background priority.
+        XCTAssertTrue(ProcessScanner.isProtectedEntry(
+            execPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/XPCServices/com.apple.Safari.SandboxBroker.xpc/Contents/MacOS/com.apple.Safari.SandboxBroker",
+            bundlePath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+            ownApp: false
+        ))
+        // XPC helper workers can be nested under the service's own Contents/Helpers.
+        XCTAssertTrue(ProcessScanner.isProtectedEntry(
+            execPath: "/Applications/DoubaoWork.app/Contents/Helpers/DoubaoWork Browser.app/Contents/XPCServices/McpService.xpc/Contents/Helpers/McpHelperWorker",
+            bundlePath: "/Applications/DoubaoWork.app",
+            ownApp: false
+        ))
+        // The XPC service executable itself is protected as well.
+        XCTAssertTrue(ProcessScanner.isProtectedEntry(
+            execPath: "/Applications/DoubaoWork.app/Contents/Helpers/DoubaoWork Browser.app/Contents/XPCServices/McpService.xpc/Contents/MacOS/McpService",
+            bundlePath: "/Applications/DoubaoWork.app",
+            ownApp: false
+        ))
+        // Ordinary app executables and Chromium-style helper apps remain manageable.
+        XCTAssertFalse(ProcessScanner.isProtectedEntry(
+            execPath: "/Applications/Safari.app/Contents/MacOS/Safari",
+            bundlePath: "/Applications/Safari.app",
+            ownApp: false
+        ))
+        XCTAssertFalse(ProcessScanner.isProtectedEntry(
+            execPath: "/Applications/DoubaoWork.app/Contents/Helpers/DoubaoWork Browser.app/Contents/Frameworks/DoubaoWork Browser Framework.framework/Versions/147.0.7727.149/Helpers/DoubaoWork Browser Helper (Renderer).app/Contents/MacOS/DoubaoWork Browser Helper (Renderer)",
+            bundlePath: "/Applications/DoubaoWork.app",
+            ownApp: false
+        ))
+    }
+
     func testLiveScanIncludesSelfAsProtected() throws {
         let scanner = ProcessScanner()
         let entries = scanner.scan()
@@ -115,5 +148,16 @@ final class ProcessScannerTests: XCTestCase {
         XCTAssertTrue(entries.allSatisfy { $0.uid == getuid() })
         XCTAssertTrue(entries.allSatisfy { $0.pid > 1 })
         XCTAssertTrue(entries.allSatisfy { !$0.path.isEmpty })
+    }
+
+    func testLiveScanProtectsXPCServiceProcesses() {
+        let scanner = ProcessScanner()
+        let entries = scanner.scan()
+        let xpcEntries = entries.filter { entry in
+            entry.path.split(separator: "/", omittingEmptySubsequences: true).contains { $0.hasSuffix(".xpc") }
+        }
+        for entry in xpcEntries {
+            XCTAssertTrue(entry.isProtected, "XPC helper must not be demoted or recorded")
+        }
     }
 }

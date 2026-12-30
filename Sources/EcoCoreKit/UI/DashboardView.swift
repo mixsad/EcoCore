@@ -152,9 +152,9 @@ public struct DashboardView: View {
             if status.isAudioGlobalPause { return "检测到音频播放 · 已暂缓降级" }
             if status.isAudioPaused {
                 if status.managedProcessCount > 0 {
-                    return "已接管 \(status.managedProcessCount) 个进程 · 音频应用保持正常调度"
+                    return "已接管 \(status.managedProcessCount) 个进程 · 音频/会议应用保持正常优先级"
                 }
-                return "正在播放音频 · 音频应用保持正常调度"
+                return "正在播放音频 · 音频/会议应用保持正常优先级"
             }
             guard status.managedProcessCount > 0 else { return "正在接管进程…" }
             if model.metrics.hardware.strategy.supportsEfficiencyCluster {

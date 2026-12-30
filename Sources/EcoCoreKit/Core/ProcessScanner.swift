@@ -124,8 +124,15 @@ public final class ProcessScanner {
     /// naturally low priority that `setpriority` cannot promote back, so touching them would
     /// leave a permanent residual. Apple apps whose executable really lives inside their own
     /// bundle (including cryptexed Safari) remain manageable.
+    ///
+    /// XPC services bundled inside otherwise-manageable apps are protected too (for example
+    /// Safari's SandboxBroker and DoubaoWork's McpService/McpHelperWorker). They manage their
+    /// own QoS and naturally return to background priority after startup. `setpriority(0)`
+    /// can report success while the priority readback stays at 4, which would leave EcoCore
+    /// retrying an XPC helper forever and keep a stale restore record after every mode is off.
     static func isProtectedEntry(execPath: String, bundlePath: String?, ownApp: Bool) -> Bool {
         if ownApp { return true }
+        if isXPCServiceExecutable(execPath) { return true }
         let systemExec = isSystemExecutablePath(execPath)
         if systemExec {
             let prefix = bundlePath.map { $0.hasSuffix("/") ? $0 : $0 + "/" }
@@ -136,6 +143,12 @@ public final class ProcessScanner {
             return isProtectedSystemBundle(bundlePath)
         }
         return false
+    }
+
+    /// True for executables nested inside an `.xpc` service, including XPC helper workers that
+    /// live below the service bundle's `Contents/Helpers` directory rather than next to it.
+    static func isXPCServiceExecutable(_ path: String) -> Bool {
+        path.split(separator: "/", omittingEmptySubsequences: true).contains { $0.hasSuffix(".xpc") }
     }
 
     private func info(forBundleAt path: String) -> BundleInfo {
