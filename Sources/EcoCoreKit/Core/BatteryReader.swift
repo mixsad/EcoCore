@@ -28,6 +28,12 @@ public struct BatterySnapshot: Sendable, Equatable {
     public var isFullyCharged: Bool
     public var voltage: Double?
     public var amperage: Double?
+    public enum Meter: Sendable {
+        case system, adapter, discharge, charge
+    }
+    public var meter: Meter = .system
+    /// IORegistry can return the same cached telemetry for several polls.
+    var powerCounter: UInt64?
     /// Real-time system power in watts (battery draw on battery, adapter draw on AC).
     public var powerWatts: Double?
     /// System estimate of minutes left while on battery.
@@ -95,7 +101,7 @@ public struct BatterySnapshot: Sendable, Equatable {
 
 /// Reads AppleSmartBattery via IOKit. No root privileges required.
 public enum BatteryReader {
-    public static func read() -> BatterySnapshot? {
+    public static func read(includeSystemPower: Bool = true) -> BatterySnapshot? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
@@ -110,7 +116,9 @@ public enum BatteryReader {
         // Since macOS 27 the PowerTelemetryData counters can stay frozen for unentitled
         // processes, while the SMC key "PSTR" still reports whole-Mac power in real time
         // (float, watts) without root. Prefer it whenever it is available.
-        if let smcWatts = SMCPower.readWatts() {
+        if includeSystemPower, let smcWatts = SMCPower.readWatts() {
+            snapshot.meter = .system
+            snapshot.powerCounter = nil
             snapshot.powerWatts = smcWatts
         }
         return snapshot
@@ -160,22 +168,27 @@ public enum BatteryReader {
         let amperage = number(props, "Amperage") ?? number(props, "InstantAmperage")
 
         // Real power: PMU telemetry (mW) first, then V × I fallback.
+        var meter = BatterySnapshot.Meter.system
         var watts: Double?
         let systemPowerIn = number(telemetry, "SystemPowerIn")
         let systemLoad = number(telemetry, "SystemLoad")
         let telemetryBatteryPower = number(telemetry, "BatteryPower")
         if external {
             if let v = systemPowerIn, v > 0 {
+                meter = .adapter
                 watts = v / 1000
             } else if let v = systemLoad, v > 0 {
                 watts = v / 1000
             } else if charging, let v = voltage, let i = amperage, i != 0 {
+                meter = .charge
                 watts = abs(v * i) / 1_000_000
             }
         } else {
             if let v = telemetryBatteryPower, v != 0 {
+                meter = .discharge
                 watts = abs(v) / 1000
             } else if let v = voltage, let i = amperage, i != 0 {
+                meter = .discharge
                 watts = abs(v * i) / 1_000_000
             } else if let v = systemLoad, v > 0 {
                 watts = v / 1000
@@ -199,7 +212,7 @@ public enum BatteryReader {
             remaining = max(1, Int((wh / w) * 60))
         }
 
-        return BatterySnapshot(
+        var result = BatterySnapshot(
             percentage: percentage,
             rawCurrentCapacity: rawCurrent,
             fullChargeCapacity: rawMax,
@@ -216,5 +229,18 @@ public enum BatteryReader {
             minutesToFull: minutesToFull,
             timestamp: timestamp
         )
+        result.meter = meter
+        let counterKey: String?
+        switch meter {
+        case .adapter: counterKey = "SystemPowerInAccumulatorCount"
+        case .system: counterKey = "SystemLoadAccumulatorCount"
+        case .discharge where telemetryBatteryPower != nil && telemetryBatteryPower != 0:
+            counterKey = "BatteryPowerAccumulatorCount"
+        default: counterKey = nil
+        }
+        if let counterKey, let count = telemetry[counterKey] as? NSNumber {
+            result.powerCounter = count.uint64Value
+        }
+        return result
     }
 }

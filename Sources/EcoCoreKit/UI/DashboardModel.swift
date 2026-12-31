@@ -25,7 +25,27 @@ public final class DashboardModel: ObservableObject {
     /// Increments on every user-initiated switch so late status reads from an older switch
     /// can never overwrite a newer selection (e.g. rapid efficiency → extreme → off clicks).
     private var switchGeneration: UInt64 = 0
-    private var lastBatteryRefresh = Date()
+    private(set) var comparison = PowerComparison()
+    @Published private(set) var panelVisible = false
+    private var sampling = false
+    private var latestBattery: BatterySnapshot?
+    private var activationObserver: NSObjectProtocol?
+
+    /// Static presentation for previews and layout tests, with no engine or recovery side effects.
+    init(metrics: SystemMetrics, status: EngineStatus, comparison: PowerComparison,
+         cpuHistory: [Double], memoryHistory: [Double]) {
+        controller = nil
+        sampler = nil
+        self.metrics = metrics
+        self.status = status
+        self.mode = status.mode
+        self.comparison = comparison
+        batteryPercentage = metrics.battery.percentage
+        hasBattery = metrics.battery.isAvailable
+        powerHistory = comparison.samples
+        self.cpuHistory = cpuHistory
+        self.memoryHistory = memoryHistory
+    }
 
     public init() {
         FrontmostTracker.shared.start()
@@ -38,7 +58,6 @@ public final class DashboardModel: ObservableObject {
         self.metrics = first
         self.batteryPercentage = first.battery.percentage
         self.hasBattery = first.battery.isAvailable
-        seedHistories(with: first)
         self.status = controller.status
 
         EcoLifecycle.shared.setShutdownHandler { [weak controller] in
@@ -61,18 +80,55 @@ public final class DashboardModel: ObservableObject {
             scheduleStatusRefresh(for: saved, generation: switchGeneration)
         }
 
-        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+        comparison.begin(mode: mode, at: Date())
+        if mode == .off {
+            comparison.record(metrics.battery, at: metrics.timestamp, mode: mode, status: status)
+        }
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.tick()
+                guard let self, self.mode == .extreme else { return }
+                FrontmostTracker.shared.refresh()
+                self.controller?.refreshNow()
             }
         }
+        scheduleSampling()
+    }
+
+    func panelVisibilityChanged(_ visible: Bool) {
+        guard panelVisible != visible else { return }
+        panelVisible = visible
+        scheduleSampling()
+        if visible {
+            if let controller { status = controller.status }
+            if let latestBattery { metrics.battery = latestBattery }
+            powerHistory = comparison.samples
+            memoryHistory = []
+            cpuHistory = []
+            batteryHistory = []
+            tick()
+        }
+    }
+
+    private func scheduleSampling() {
+        guard isStarted else { return }
+        let interval = comparison.interval(visible: panelVisible, at: Date())
+        guard timer?.timeInterval != interval else { return }
+        timer?.invalidate()
+        let timer = Timer(fire: Date().addingTimeInterval(interval), interval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.tick() }
+        }
+        timer.tolerance = interval == PowerComparison.quickInterval ? 0.2 : 5
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        tick()
     }
 
     public func setMode(_ newMode: EcoMode) {
         guard newMode != mode else { return }
+        comparison.begin(mode: newMode, at: Date())
+        powerHistory = []
+        scheduleSampling()
         mode = newMode
         switchGeneration &+= 1
         let generation = switchGeneration
@@ -91,11 +147,15 @@ public final class DashboardModel: ObservableObject {
             return
         }
 
-        status = EngineStatus(mode: newMode, lastUpdated: Date())
         scheduleStatusRefresh(for: newMode, generation: generation)
     }
 
     public func shutdown() {
+        isStarted = false
+        if let observer = activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            activationObserver = nil
+        }
         timer?.invalidate()
         timer = nil
         switchGeneration &+= 1
@@ -115,96 +175,57 @@ public final class DashboardModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             guard let self, self.switchGeneration == generation, self.mode == expected else { return }
             let raw = self.controller?.status ?? EngineStatus(mode: expected, lastUpdated: Date())
-            self.status = raw.mode == expected ? raw : EngineStatus(mode: expected, lastUpdated: Date())
+            if raw.mode == expected { self.status = raw }
         }
-    }
-
-    private func seedHistories(with metrics: SystemMetrics) {
-        let power = metrics.battery.powerWatts ?? 0
-        let usedFraction = metrics.memory.totalBytes > 0
-            ? Double(metrics.memory.usedBytes) / Double(metrics.memory.totalBytes)
-            : 0
-        powerHistory = Array(repeating: power, count: historyLimit)
-        cpuHistory = Array(repeating: metrics.cpuPressure, count: historyLimit)
-        memoryHistory = Array(repeating: usedFraction, count: historyLimit)
-        batteryHistory = Array(repeating: metrics.battery.percentage, count: historyLimit)
     }
 
     private func tick() {
-        guard let sampler else { return }
-        let now = Date()
-        let panelVisible = isPanelOnScreen()
-
-        if panelVisible {
-            // Panel open: refresh everything at 1 Hz for the dashboard.
-            lastBatteryRefresh = now
-            FrontmostTracker.shared.refresh()
-            status = controller?.status ?? status
-            sampleQueue.async { [weak self] in
-                let sample = sampler.sample()
-                DispatchQueue.main.async {
-                    guard let self else { return }
+        guard isStarted, !sampling, let sampler else { return }
+        sampling = true
+        let visible = panelVisible
+        let selection = switchGeneration
+        if visible { FrontmostTracker.shared.refresh() }
+        sampleQueue.async { [weak self] in
+            let now = Date()
+            let sample = visible ? sampler.sample() : nil
+            let battery = sample?.battery ?? MetricsSampler.samplePower()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.sampling = false
+                guard self.isStarted, selection == self.switchGeneration else { return }
+                let status = self.controller?.status ?? self.status
+                // Closing a panel during a read must not throw away a valid measurement.
+                self.recordPower(battery, at: now, status: status)
+                guard self.panelVisible else { return }
+                if let sample {
                     self.apply(sample)
-                    if let controller = self.controller {
-                        self.status = controller.status
-                    }
-                }
-            }
-        } else {
-            // Panel hidden: never publish metrics/status here. Publishing them forces SwiftUI
-            // to re-render the hidden MenuBarExtra glass panel every second, which cost ~30% CPU
-            // on M1 Pro even in "off" mode. The menu bar only needs a cheap battery-only refresh.
-            guard now.timeIntervalSince(lastBatteryRefresh) >= 30 else { return }
-            lastBatteryRefresh = now
-            sampleQueue.async { [weak self] in
-                let battery = BatteryReader.read()
-                DispatchQueue.main.async {
-                    guard let self, let battery else { return }
-                    let pct = battery.percentage
-                    if self.batteryPercentage != pct {
-                        self.batteryPercentage = pct
-                    }
-                    let hasBattery = battery.isAvailable
-                    if self.hasBattery != hasBattery {
-                        self.hasBattery = hasBattery
-                    }
+                } else {
+                    // The panel opened while a power-only sample was in flight.
+                    self.tick()
                 }
             }
         }
     }
 
-    /// True only while the MenuBarExtra window (400×473 pt) is actually on a screen. macOS keeps
-    /// the hidden panel window alive off-screen (negative / far-away coordinates), so `isVisible`
-    /// alone is not enough.
-    private func isPanelOnScreen() -> Bool {
-        // `NSApp` is nil while SwiftUI constructs the App (start() runs in EcoCoreApp.init).
-        guard let app = NSApp else { return false }
-        let visibleFrames = NSScreen.screens.map(\.visibleFrame)
-        guard !visibleFrames.isEmpty else { return false }
-        return app.windows.contains { window in
-            guard window.isVisible else { return false }
-            let frame = window.frame
-            guard frame.width >= 300, frame.width <= 600,
-                  frame.height >= 300, frame.height <= 700 else { return false }
-            return visibleFrames.contains { $0.intersects(frame) }
-        }
+    func recordPower(_ battery: BatterySnapshot, at now: Date, status: EngineStatus) {
+        latestBattery = battery
+        comparison.record(battery, at: now, mode: mode, status: status)
+        scheduleSampling()
+        if batteryPercentage != battery.percentage { batteryPercentage = battery.percentage }
+        if hasBattery != battery.isAvailable { hasBattery = battery.isAvailable }
+        if panelVisible { self.status = status }
     }
 
     private func apply(_ sample: SystemMetrics) {
         metrics = sample
-        let pct = sample.battery.percentage
-        if batteryPercentage != pct {
-            batteryPercentage = pct
+        if sample.battery.powerCounter != nil && !comparison.samples.isEmpty {
+            powerHistory = comparison.samples
+        } else if let watts = sample.battery.powerWatts, watts.isFinite, watts > 0 {
+            append(&powerHistory, value: watts)
         }
-        let hasBattery = sample.battery.isAvailable
-        if self.hasBattery != hasBattery {
-            self.hasBattery = hasBattery
-        }
-        let power = sample.battery.powerWatts ?? 0
         let usedFraction = sample.memory.totalBytes > 0
             ? Double(sample.memory.usedBytes) / Double(sample.memory.totalBytes)
             : 0
-        append(&powerHistory, value: power)
         append(&cpuHistory, value: sample.cpuPressure)
         append(&memoryHistory, value: usedFraction)
         append(&batteryHistory, value: sample.battery.percentage)

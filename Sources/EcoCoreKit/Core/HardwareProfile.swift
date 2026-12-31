@@ -256,7 +256,7 @@ public struct HardwareProfile: Sendable, Equatable {
         )
     }
 
-    /// "Apple M1 Pro · 8P + 2E"
+    /// "Apple M1 Pro · 8P + 2E" (stable machine-readable summary used by tests and benchmarks)
     public var coreSummary: String {
         if efficiencyCores > 0 {
             return "\(performanceCores)P + \(efficiencyCores)E"
@@ -264,9 +264,33 @@ public struct HardwareProfile: Sendable, Equatable {
         return "\(physicalCores) 核"
     }
 
+    /// Localized core layout, e.g. "8P + 2E · 10 核" / "8P + 2E · 10 cores".
+    public var localizedCoreSummary: String {
+        if efficiencyCores > 0 {
+            return L10n.format("hardware.peSummary", performanceCores, efficiencyCores, totalCores)
+        }
+        if totalCores > physicalCores {
+            return L10n.format("hardware.coresThreads", physicalCores, totalCores)
+        }
+        return L10n.format("hardware.coresNoCluster", totalCores)
+    }
+
+    /// Localized name of the selected strategy for the panel header.
+    public var localizedStrategyName: String {
+        if efficiencyCores > 0 {
+            switch efficiencyCores {
+            case 6...: return L10n.t("strategy.wide")
+            case 4...5: return L10n.t("strategy.quad")
+            case 2...3: return L10n.t("strategy.dual")
+            default: return L10n.t("strategy.single")
+            }
+        }
+        return tier == .intel ? L10n.t("strategy.intelQoS") : L10n.t("strategy.generic")
+    }
+
     /// "32 GB" (whole-GB configurations such as 8 GB Macs still read "8 GB")
     public var memorySummary: String {
-        guard memoryBytes > 0 else { return "内存未知" }
+        guard memoryBytes > 0 else { return L10n.t("hardware.memoryUnknown") }
         let gb = Double(memoryBytes) / 1_073_741_824.0
         if gb >= 10 || abs(gb.rounded() - gb) < 0.05 {
             return String(format: "%.0f GB", gb)

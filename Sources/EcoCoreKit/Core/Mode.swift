@@ -15,23 +15,23 @@ public enum EcoMode: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var shortTitle: String {
         switch self {
-        case .off: return "关闭"
-        case .efficiency: return "能效核心"
-        case .extreme: return "极致单核"
+        case .off: return L10n.t("mode.off.short")
+        case .efficiency: return L10n.t("mode.efficiency.short")
+        case .extreme: return L10n.t("mode.extreme.short")
         }
     }
 
     public var title: String {
         switch self {
-        case .off: return "关闭"
-        case .efficiency: return "仅能效核心"
-        case .extreme: return "极致省电 · 单核"
+        case .off: return L10n.t("mode.off.title")
+        case .efficiency: return L10n.t("mode.efficiency.title")
+        case .extreme: return L10n.t("mode.extreme.title")
         }
     }
 
     public var symbol: String {
         switch self {
-        case .off: return "power"
+        case .off: return "leaf"
         case .efficiency: return "leaf.fill"
         case .extreme: return "bolt.fill"
         }
@@ -48,11 +48,11 @@ public enum EcoMode: String, CaseIterable, Codable, Sendable, Identifiable {
     public var summary: String {
         switch self {
         case .off:
-            return "系统默认调度，未接管任何进程"
+            return L10n.t("mode.off.summary")
         case .efficiency:
-            return "所有用户进程压入能效核心，保留高刷与亮度"
+            return L10n.t("mode.efficiency.summary")
         case .extreme:
-            return "后台应用冻结，前台限速至单核，保留高刷与亮度"
+            return L10n.t("mode.extreme.summary")
         }
     }
 }

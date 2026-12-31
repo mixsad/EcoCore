@@ -40,8 +40,12 @@ struct MenuBarLabel: View {
                     .monospacedDigit()
             }
         }
-        .help("EcoCore · \(mode.title)")
-        .accessibilityLabel(hasBattery ? "EcoCore，\(mode.title)，电量 \(Int(percentage.rounded()))%" : "EcoCore，\(mode.title)")
+        .help(L10n.format("menubar.help", mode.title))
+        .accessibilityLabel(
+            hasBattery
+                ? L10n.format("menubar.a11y", mode.title, Int(percentage.rounded()))
+                : L10n.format("menubar.a11yNoBattery", mode.title)
+        )
     }
 }
 

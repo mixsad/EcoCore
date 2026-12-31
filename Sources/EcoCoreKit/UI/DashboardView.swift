@@ -1,16 +1,9 @@
 import SwiftUI
 
-/// The menu bar popover dashboard.
-///
-/// Layout rules (Apple HIG / Liquid Glass):
-/// - The panel sits on the system's own popover material; no custom background glass or cards.
-/// - Glass is used only on the functional layer: the mode selector and the quit button.
-/// - Data (battery ring, core bars, metrics) is flat content with hierarchy from typography,
-///   spacing and hairline dividers rather than boxes.
+/// A pocket field notebook. Only the visible illustration has a motion clock.
 public struct DashboardView: View {
     @ObservedObject private var model: DashboardModel
     private let onQuit: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(model: DashboardModel, onQuit: @escaping () -> Void = {}) {
         self.model = model
@@ -18,275 +11,150 @@ public struct DashboardView: View {
     }
 
     public var body: some View {
-        ZStack {
-            EcoBackdrop()
-
-            VStack(alignment: .leading, spacing: 0) {
-                header
-
-                ModeSelector(selected: model.mode) { mode in
-                    model.setMode(mode)
+        VStack(alignment: .leading, spacing: 11) {
+            header
+            HStack(spacing: 18) {
+                BatterySketch(battery: model.metrics.battery, mode: model.mode, visible: model.panelVisible)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(heroCaption).foregroundStyle(EcoTheme.muted)
+                    Text(heroValue).font(.system(size: 26, weight: .bold, design: .rounded))
+                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
+                    Text(heroSubtitle).foregroundStyle(EcoTheme.muted).lineLimit(2)
                 }
-                .padding(.top, 16)
-
-                statusRow
-                    .padding(.top, 10)
-
-                heroSection
-                    .padding(.top, 12)
-
-                Hairline()
-                    .padding(.top, 16)
-
-                coresSection
-                    .padding(.top, 12)
-
-                Hairline()
-                    .padding(.top, 14)
-
-                metricsRow
-                    .padding(.top, 12)
-
-                Hairline()
-                    .padding(.top, 12)
-
-                footer
-                    .padding(.top, 9)
+                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
+            ModeSelector(selected: model.mode, onSelect: model.setMode)
+            HStack(spacing: 6) {
+                Circle().fill(statusColor).frame(width: 7, height: 7)
+                Text(statusLine).font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1).minimumScaleFactor(0.78)
+            }
+            .help(model.status.lastError ?? model.mode.summary)
+            impactSection
+            metricsRow
+            CoreSchedulingView(cores: model.metrics.cores)
+            Hairline()
+            footer
         }
+        .foregroundStyle(EcoTheme.ink)
+        .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 13)
         .frame(width: EcoTheme.panelWidth)
+        .background(EcoBackdrop())
+        .background(PanelVisibility(changed: model.panelVisibilityChanged))
+        .onDisappear { model.panelVisibilityChanged(false) }
     }
-
-    // MARK: - Header
 
     private var header: some View {
-        HStack(spacing: 9) {
-            Image(systemName: model.mode.symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(EcoTheme.tint(for: model.mode))
-                .frame(width: 20, height: 20)
-                .contentTransition(.symbolEffect(.replace))
-                .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: model.mode)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text("EcoCore")
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text(headerSubtitle)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+        HStack(spacing: 8) {
+            Image(systemName: "leaf.fill").font(.system(size: 20)).foregroundStyle(EcoTheme.accent)
+                .rotationEffect(.degrees(-12))
+            Text("EcoCore")
+                .font(.custom("Noteworthy-Bold", size: 23))
+                .rotationEffect(.degrees(-2))
+                .background(alignment: .bottom) {
+                    PencilRule().stroke(EcoTheme.mint, lineWidth: 6).frame(height: 6)
+                }
+            Spacer(minLength: 10)
+            let hardware = model.metrics.hardware
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(hardware.chipName).font(.system(size: 12, weight: .bold, design: .rounded))
+                Text(hardware.localizedCoreSummary).font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(EcoTheme.muted)
             }
-
-            Spacer(minLength: 8)
-
-            Button(action: onQuit) {
-                Image(systemName: "power")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.9))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .ecoGlassCircle(interactive: true)
-            .help("退出 EcoCore（恢复全部进程）")
-            .accessibilityLabel("退出 EcoCore")
+            .lineLimit(1).minimumScaleFactor(0.78).help(hardware.localizedStrategyName)
         }
     }
 
-    private var headerSubtitle: String {
-        let hw = model.metrics.hardware
-        return "\(hw.chipName) · \(hw.coreSummary) · \(hw.strategy.name)"
-    }
-
-    // MARK: - Status line
-
-    private var statusRow: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(statusDotColor)
-                .frame(width: 5.5, height: 5.5)
-            Text(statusLine)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .contentTransition(.opacity)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: statusLine)
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private var statusDotColor: Color {
-        let status = model.status
-        switch model.mode {
-        case .off:
-            return status.lastRestoreClean ? Color.primary.opacity(0.38) : EcoTheme.amberSoft
-        case .efficiency:
-            return EcoTheme.brandSoft
-        case .extreme:
-            return EcoTheme.amberSoft
-        }
+    private var statusColor: Color {
+        let state = model.status
+        if !state.lastRestoreClean || state.failedDemotionCount > 0 || state.lastError != nil { return EcoTheme.warning }
+        return EcoTheme.tint(for: model.mode)
     }
 
     private var statusLine: String {
         let status = model.status
         let synced = status.mode == model.mode
+        if status.lastError != nil { return L10n.t("status.error") }
+        if !synced { return L10n.t("status.takingOver") }
+        if status.failedDemotionCount > 0 {
+            return L10n.format("status.failed", status.managedProcessCount, status.failedDemotionCount, status.frozenGroupCount)
+        }
         switch model.mode {
         case .off:
             if !status.lastRestoreClean {
-                return "正在收尾恢复 · 仍有 \(status.residualProcessCount) 个进程待恢复"
+                return L10n.format("status.restoring", status.residualProcessCount)
             }
             if status.lastUpdated == .distantPast {
-                return "系统默认调度 · 未接管任何进程"
+                return L10n.t("status.off.idle")
             }
-            return "已恢复系统默认调度 · 0 残留进程"
+            return L10n.t("status.off.restored")
         case .efficiency:
-            guard synced else { return "正在接管进程…" }
-            if status.isAudioGlobalPause { return "检测到音频播放 · 已暂缓降级" }
+            if status.isAudioGlobalPause { return L10n.t("status.eff.audioGlobal") }
             if status.isAudioPaused {
                 if status.managedProcessCount > 0 {
-                    return "已接管 \(status.managedProcessCount) 个进程 · 音频/会议应用保持正常优先级"
+                    return L10n.format("status.eff.audioManaged", status.managedProcessCount)
                 }
-                return "正在播放音频 · 音频/会议应用保持正常优先级"
+                return L10n.t("status.eff.audioPlaying")
             }
-            guard status.managedProcessCount > 0 else { return "正在接管进程…" }
+            guard status.managedProcessCount > 0 else { return L10n.t("status.empty") }
             if model.metrics.hardware.strategy.supportsEfficiencyCluster {
-                return "已接管 \(status.managedProcessCount) 个进程 · 全部运行在能效核心"
+                return L10n.format("status.eff.managedE", status.managedProcessCount)
             }
-            return "已接管 \(status.managedProcessCount) 个进程 · 已降为后台 QoS"
+            return L10n.format("status.eff.managedQoS", status.managedProcessCount)
         case .extreme:
-            guard synced else { return "正在接管进程…" }
-            if status.isAudioGlobalPause { return "检测到音频播放 · 已暂缓降级、冻结与限速" }
+            if status.isAudioGlobalPause { return L10n.t("status.ext.audioGlobal") }
             if status.isAudioPaused {
                 if status.frozenGroupCount > 0 {
-                    return "已冻结 \(status.frozenGroupCount) 个后台应用 · 音频/会议前台不限速"
+                    return L10n.format("status.ext.audioFrozen", status.frozenGroupCount)
                 }
-                return "音频/会议前台不限速 · 后台暂无冻结对象"
+                return L10n.t("status.ext.audioNone")
             }
             if status.frozenGroupCount > 0 {
-                return "已冻结 \(status.frozenGroupCount) 个后台应用 · 前台限速至单核"
+                return L10n.format("status.ext.frozen", status.frozenGroupCount)
             }
-            return "前台限速只对单核生效 · 暂无后台应用需要冻结"
-        }
-    }
-
-    // MARK: - Hero
-
-    private var heroSection: some View {
-        let battery = model.metrics.battery
-        return HStack(alignment: .center, spacing: 18) {
-            if battery.isAvailable {
-                BatteryRing(
-                    percentage: battery.percentage,
-                    tint: ringTint,
-                    symbol: batterySymbol
-                )
-                .frame(width: 118, height: 118)
-            } else {
-                ZStack {
-                    Circle()
-                        .stroke(Color.primary.opacity(0.08), lineWidth: 10)
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 34, weight: .medium))
-                        .foregroundStyle(EcoTheme.glow(for: model.mode))
-                }
-                .frame(width: 118, height: 118)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("无内置电池")
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(heroCaption)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Text(heroValue)
-                    .font(.system(size: 27, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.66)
-                    .contentTransition(.numericText())
-                Text(heroSubtitle)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-            }
-            .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: heroValue)
-            .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: heroCaption)
-
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var ringTint: Color {
-        let battery = model.metrics.battery
-        if !battery.isAvailable { return EcoTheme.glow(for: model.mode) }
-        if battery.isCharging { return EcoTheme.brandSoft }
-        if battery.percentage <= 20 { return EcoTheme.amberSoft }
-        return EcoTheme.glow(for: model.mode)
-    }
-
-    private var batterySymbol: String {
-        let battery = model.metrics.battery
-        if battery.timestamp == .distantPast { return "desktopcomputer" }
-        if battery.isExternalPower {
-            return battery.isCharging ? "bolt.fill" : "plug.fill"
-        }
-        switch battery.percentage {
-        case 88...: return "battery.100"
-        case 63..<88: return "battery.75"
-        case 38..<63: return "battery.50"
-        case 13..<38: return "battery.25"
-        default: return "battery.0"
+            return L10n.t("status.ext.none")
         }
     }
 
     private var heroCaption: String {
         let battery = model.metrics.battery
-        if !battery.isAvailable { return "本机状态" }
+        if !battery.isAvailable { return L10n.t("hero.caption.local") }
         if battery.isExternalPower {
-            if battery.isCharging { return "充电中" }
-            return battery.isFullyCharged ? "已充满" : "电源适配器"
+            if battery.isCharging { return L10n.t("hero.caption.charging") }
+            return battery.isFullyCharged ? L10n.t("hero.caption.charged") : L10n.t("hero.caption.adapter")
         }
-        return "预计可用"
+        return L10n.t("hero.caption.remaining")
     }
 
     private var heroValue: String {
         let battery = model.metrics.battery
-        if !battery.isAvailable { return "外接供电" }
+        if !battery.isAvailable { return L10n.t("hero.value.external") }
         if battery.isExternalPower {
             if battery.isCharging {
                 if let minutes = battery.minutesToFull { return formatDuration(minutes) }
-                return "充电中"
+                return L10n.t("hero.caption.charging")
             }
-            return "外接供电"
+            return L10n.t("hero.value.external")
         }
         if let minutes = battery.remainingMinutes { return formatDuration(minutes) }
-        return "估算中"
+        return L10n.t("hero.value.estimating")
     }
 
     private var heroSubtitle: String {
         let battery = model.metrics.battery
         if !battery.isAvailable {
             let hw = model.metrics.hardware
-            return "无内置电池 · \(hw.memorySummary) 内存 · \(hw.physicalCores) 核"
+            return L10n.format("hero.subtitle.desktop", hw.memorySummary, hw.physicalCores)
         }
         var parts: [String] = []
         if let health = battery.health {
-            parts.append(String(format: "电池健康 %.0f%%", health * 100))
+            parts.append(L10n.format("hero.health", health * 100))
         }
         if let cycles = battery.cycleCount {
-            parts.append("\(cycles) 次循环")
+            parts.append(L10n.format("hero.cycles", cycles))
         }
-        if parts.isEmpty { return "电池信息不可用" }
+        if parts.isEmpty { return L10n.t("hero.infoUnavailable") }
         return parts.joined(separator: " · ")
     }
 
@@ -295,38 +163,57 @@ public struct DashboardView: View {
         let hours = total / 60
         let mins = total % 60
         if hours > 0 {
-            return mins == 0 ? "\(hours) 小时" : "\(hours) 小时 \(mins) 分"
+            return mins == 0
+                ? L10n.format("duration.hours", hours)
+                : L10n.format("duration.hoursMinutes", hours, mins)
         }
-        return "\(mins) 分钟"
+        return L10n.format("duration.minutes", mins)
     }
 
-    // MARK: - Cores
-
-    private var coresSection: some View {
-        let hw = model.metrics.hardware
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("计算核心")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(coreSummaryText(hw))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+    private var impactSection: some View {
+        let comparison = model.comparison
+        let average = comparison.average.map { String(format: "%.1f W", $0) } ?? "—"
+        let delta = comparison.delta
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(L10n.t("meter.average")).font(.system(size: 12, weight: .semibold))
+                Text(average).font(.system(size: 18, weight: .bold, design: .rounded))
+                Spacer(minLength: 0)
+                if let delta {
+                    Text(L10n.format("meter.delta", delta))
+                        .foregroundStyle(abs(delta) < 0.05 ? EcoTheme.muted : (delta < 0 ? EcoTheme.accent : EcoTheme.warning))
+                } else if comparison.average == nil && canMeasure && !comparison.stale {
+                    Text(L10n.t("meter.sampling")).foregroundStyle(EcoTheme.muted)
+                } else if let base = comparison.baseline, model.mode != .off {
+                    Text(L10n.format("meter.base", base))
+                }
             }
-            CoreBarsView(cores: model.metrics.cores, mode: model.mode)
+            .monospacedDigit().font(.system(size: 12, weight: .semibold, design: .rounded))
+            Text(meterNote).font(.system(size: 10.8, weight: .medium)).foregroundStyle(EcoTheme.muted)
         }
+        .lineLimit(1).minimumScaleFactor(0.77)
+        .padding(.horizontal, 13).padding(.vertical, 9)
+        .background(InkBox().fill(EcoTheme.mint.opacity(0.44)))
+        .overlay(InkBox().stroke(EcoTheme.accent.opacity(0.7), lineWidth: 1.25))
+        .accessibilityElement(children: .combine)
     }
 
-    private func coreSummaryText(_ hw: HardwareProfile) -> String {
-        if hw.efficiencyCores > 0 {
-            return "\(hw.performanceCores)P + \(hw.efficiencyCores)E · \(hw.totalCores) 核"
+    private var canMeasure: Bool {
+        PowerComparison.canMeasure(model.metrics.battery, mode: model.mode, status: model.status)
+    }
+
+    private var meterNote: String {
+        if model.comparison.stale { return L10n.t("meter.stale") }
+        guard canMeasure else { return L10n.t("meter.paused") }
+        if model.comparison.waitingForUpdate && model.comparison.average == nil {
+            return L10n.t("meter.waiting")
         }
-        if hw.totalCores > hw.physicalCores {
-            return "\(hw.physicalCores) 核 · \(hw.totalCores) 线程"
+        if model.mode == .off {
+            return L10n.t(model.comparison.baseline == nil ? "meter.collect" : "meter.ready")
         }
-        return "\(hw.totalCores) 核 · 无独立能效簇"
+        if model.comparison.average == nil { return L10n.t("meter.active") }
+        guard let base = model.comparison.baseline else { return L10n.t("meter.needBase") }
+        return L10n.format("meter.note", base, model.comparison.samples.count)
     }
 
     // MARK: - Metrics
@@ -338,42 +225,40 @@ public struct DashboardView: View {
         let totalGB = Double(memory.totalBytes) / Double(1_073_741_824)
         let memoryDetail: String
         if memory.pressureLevel >= 4 {
-            memoryDetail = String(format: "共 %.0f GB · 紧张", totalGB)
+            memoryDetail = L10n.format("metric.memoryTotalTight", totalGB)
         } else if memory.pressureLevel >= 2 {
-            memoryDetail = String(format: "共 %.0f GB · 偏高", totalGB)
+            memoryDetail = L10n.format("metric.memoryTotalHigh", totalGB)
         } else {
-            memoryDetail = String(format: "共 %.0f GB", totalGB)
+            memoryDetail = L10n.format("metric.memoryTotal", totalGB)
         }
 
-        let power = model.metrics.battery.powerWatts
+        let battery = model.metrics.battery
+        let power = battery.powerWatts
         let powerValue = power.map { String(format: "%.1f", $0) } ?? "—"
         let powerDetail: String
-        if !model.metrics.battery.isAvailable {
-            powerDetail = "整机功耗"
-        } else if model.metrics.battery.isExternalPower {
-            powerDetail = "适配器输入"
-        } else {
-            powerDetail = "电池放电"
+        switch battery.meter {
+        case .system: powerDetail = L10n.t("metric.powerSystem")
+        case .adapter: powerDetail = L10n.t("metric.powerAdapter")
+        case .discharge: powerDetail = L10n.t("metric.powerBattery")
+        case .charge: powerDetail = L10n.t("metric.powerCharge")
         }
         let maxPower = max(12.0, (model.powerHistory.max() ?? 12) * 1.18)
-        let modeTint: Color = model.mode == .off ? EcoTheme.slate : EcoTheme.glow(for: model.mode)
-        let pressureTint: Color = pressure > 0.78 ? EcoTheme.amberSoft : modeTint
+        let modeTint: Color = EcoTheme.accent
+        let pressureTint: Color = pressure > 0.78 ? EcoTheme.warning : EcoTheme.muted
 
-        return HStack(alignment: .center, spacing: 12) {
+        return HStack(alignment: .center, spacing: 20) {
             MetricCell(
-                label: "CPU 压力",
+                label: L10n.t("metric.cpu"),
                 value: String(format: "%.0f", pressure * 100),
                 unit: "%",
-                detail: String(format: "负载 %.1f", model.metrics.loadAverage),
+                detail: L10n.format("metric.cpuDetail", model.metrics.loadAverage),
                 history: model.cpuHistory,
                 range: 0...1,
                 tint: pressureTint
             )
 
-            VerticalHairline().frame(height: 64)
-
             MetricCell(
-                label: "内存",
+                label: L10n.t("metric.memory"),
                 value: String(format: "%.1f", usedGB),
                 unit: "GB",
                 detail: memoryDetail,
@@ -382,32 +267,32 @@ public struct DashboardView: View {
                 tint: EcoTheme.memory
             )
 
-            VerticalHairline().frame(height: 64)
-
             MetricCell(
-                label: "功耗",
+                label: L10n.t("metric.power"),
                 value: powerValue,
                 unit: "W",
-                detail: powerDetail,
-                history: model.powerHistory,
+                detail: model.comparison.stale || model.comparison.waitingForUpdate ? L10n.t("metric.lastReport") : powerDetail,
+                history: model.comparison.stale ? [] : model.powerHistory,
                 range: 0...maxPower,
                 tint: modeTint
             )
         }
     }
 
-    // MARK: - Footer
-
     private var footer: some View {
-        HStack {
-            Text("保留 ProMotion 与屏幕亮度 · 完全本地")
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(.tertiary)
-            Spacer()
-            Text("v\(EcoTheme.version)")
-                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.tertiary)
+        HStack(spacing: 7) {
+            Text(L10n.format("footer.version", EcoTheme.version)).bold()
+            Text(L10n.t("footer.local")).lineLimit(1).minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
+            Button(action: onQuit) {
+                Label(L10n.t("quit.title"), systemImage: "power").font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 10).frame(height: 25)
+                    .overlay(InkBox().stroke(EcoTheme.muted, lineWidth: 1.1))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help(L10n.t("quit.help"))
+            .accessibilityLabel(L10n.t("quit.label")).accessibilityHint(L10n.t("quit.help"))
         }
+        .font(.system(size: 10.5, weight: .medium)).foregroundStyle(EcoTheme.muted)
     }
 }

@@ -1,6 +1,6 @@
 # EcoCore 设计文档
 
-本文记录 EcoCore 1.2.2 的技术调研结论、硬件自适应策略、调度算法、恢复不变量、Liquid Glass UI 规格与测试/发布流程，供二次开发与 GitHub 贡献者参考。实测数据见 [`AUDIT-REPORT.md`](AUDIT-REPORT.md)。
+本文记录 EcoCore 1.4.1 的技术调研结论、硬件自适应策略、调度算法、恢复不变量、界面与本地化规格、功耗对比口径与测试/发布流程，供二次开发与 GitHub 贡献者参考。实测数据见 [`AUDIT-REPORT.md`](AUDIT-REPORT.md)。
 
 ## 1. 背景与目标
 
@@ -41,7 +41,7 @@ EcoCore 的目标：
 │         ▼                                         ▼                                │
 │  DashboardModel (@MainActor, @Published) ──► EcoLifecycle.shared (退出恢复钩子)    │
 │     │  ▲           │                                                               │
-│     │  │ 1s poll   │ setMode / shutdown                                           │
+│     │  │ 2s poll   │ setMode / shutdown                                           │
 │     │  │           ▼                                                               │
 │  MetricsSampler   ModeController ──► EngineRuntime (live or injected fake)         │
 │     │              │                     ├─ ProcessScanner (libproc + responsibility)│
@@ -51,14 +51,14 @@ EcoCore 的目标：
 │     │              │                     ├─ FrontmostTracker (main-thread snapshot) │
 │     │              │                     └─ eco_task_cpu_time (Mach timebase 换算)  │
 │     ▼              ▼                                                               │
-│  DashboardView (SwiftUI + Liquid Glass) ← Theme / Components / GlassCompat         │
+│  DashboardView (SwiftUI panel) ← Theme / Components / GlassCompat / L10n           │
 └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 模块职责
 
 - **EcoCoreKit/Core**：纯逻辑，不依赖 SwiftUI；除 `FrontmostTracker` 只在主线程更新快照外，引擎全部在自己的串行队列运行。
-- **EcoCoreKit/UI**：`DashboardModel` 每秒在专用串行队列采样 `MetricsSampler`，回到主线程发布；`DashboardView` 只读模型并驱动 SwiftUI 动效。
+- **EcoCoreKit/UI**：`DashboardModel` 在面板可见时每两秒在专用串行队列采样 `MetricsSampler`，回到主线程发布；`DashboardView` 只读模型并更新 SwiftUI 面板。
 - **CProc**：薄 C shim，封装 `proc_listpids`、`proc_pidinfo`、`proc_pidpath`、`kill(pid, 0)`、`dlsym(responsibility_get_pid_responsible_for_pid)`、`ec_pid_priority`（`PROC_PIDTASKINFO.pti_priority`）、`ec_task_cpu_time`（`mach_timebase_info` 换算为纳秒）、`ec_smc_read_float`（AppleSMC `PSTR` 等 4 字符 key）。
 - **EcoBench**：独立可执行文件 `eco-bench`，提供可复现的 A/B 交错功耗基准，用于验证模式切换对整机功率的实际影响。
 
@@ -119,23 +119,13 @@ EcoCore 的目标：
 
 ### 5.3 模式 1：仅能效核心
 
-定时器周期不再固定 10 Hz：极致模式需要 100 ms 限速粒度，仍保持 `tickInterval`；能效核心模式按 `max(tickInterval, min(strategy.scanInterval, 1.0))` 运行（M1 Pro 上约 1 Hz，扫描仍每 2 s 一次），首次切换在 `transitionLocked` 内同步执行，不延迟生效。能效模式不做 `SIGSTOP`。
+能效模式约每秒检查音频和前台变化，按策略间隔重新扫描进程，不发送暂停信号。只在扫描或前台组、音频状态变化时重新计算保护与调度策略。对已降级的进程回读优先级，发现调度状态丢失时重新应用。降级失败会计入状态行，对同一 PID 等待 30 秒再尝试，避免不断重写恢复文件。
 
-每个 tick：
-
-1. 先做音频检测（输出与麦克风输入）：无音频时保护集为空；有精确归因时保护集由下述规则计算（含 `neverDemoteBundleIDs` 与输入法）；有音频但无法归因时全局暂缓降级（并释放已有降级），直接返回；
-2. 降级保护规则 `protectedFromDemotionLocked`：
-   - `neverDemoteBundleIDs` 整组不降级；
-   - 输入法（`/Library/Input Methods/`、`~/Library/Input Methods/`）不降级，避免输入延迟；
-   - 无 E 核（Intel / 虚拟机）：正在发声的 App 组 + 会议/通话类 App 保持正常优先级，避免 `PRIO_DARWIN_BG` 压低实时音频线程导致爆音；
-   - 有 E 核（Apple Silicon）：后台媒体/音频 App 照常降级到能效核；只有**正在通话/使用麦克风的会议 App**（`callBundleIDs` 且音频/麦克风活跃，含后台）和**前台正在播放音视频的 App** 保持正常优先级，保证通话、共享屏幕与视频播放流畅；空闲的微信/QQ 等聊天窗口正常降级；
-3. 对保护集中此前已被降级的 pid 立即 `setpriority(…, 0)` 恢复优先级；
-4. 遍历其余可管理进程：对尚未降级且原本不是后台优先级的 pid 调用 `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)`，成功则记入 `clampedPids`；
-5. 发布 `managedProcessCount` 与音频状态。
+输入法和 `neverDemoteBundleIDs` 中的应用组保持正常优先级。Intel 上音频应用与会议应用也保持正常优先级。有能效核的机型保护活跃的会议应用与前台音视频，后台媒体可以降级。macOS 根据实际负载选择核心。
 
 ### 5.4 模式 2：极致单核
 
-每个 tick 按顺序执行：
+前台 CPU 预算按真实时间差计算。连续 2 秒低于四分之一核且没有限速挂起时，从 100 ms 放宽到 250 ms。前台切换会触发刷新，心跳边界可提前唤醒引擎。
 
 1. **前台解析**：`FrontmostTracker` 快照 → 匹配 `cachedGroups`；若前台是 EcoCore 自身面板，沿用上一次的非 EcoCore 前台 App，避免点开面板的瞬间把原 App 冻结；
 2. **音频精确归因**（macOS 14.4+ HAL process objects）：
@@ -145,7 +135,7 @@ EcoCore 的目标：
 3. **能效带**：与模式 1 相同的全量降级（新出现的进程也在此补齐），使用同一份降级保护集（`neverDemoteBundleIDs`、输入法、Intel 音频/会议 App、Apple Silicon 活跃通话与前台音视频）；保护集中的进程此前已被降级时，本 tick 立即恢复优先级，哪怕音频/通话是在模式开启后才开始的；
 4. **立即解冻前台组**；
 5. **前台切换时清零**令牌桶状态与限速挂起集合；
-6. **后台冻结**：对所有 `isApplication == true` 且非前台、非豁免、非音频产生者的组发送 `SIGSTOP`；已冻结的组按策略心跳脉冲运行（`pulseEvery = heartbeatPeriod / tick`，`pulseTicks = heartbeatPulse / tick`）；新出现的 pid 按当前脉冲状态追加 `SIGSTOP` 或 `SIGCONT`；
+6. **后台冻结**：对所有 `isApplication == true` 且非前台、非豁免、非音频产生者的组发送 `SIGSTOP`；已冻结的组按策略心跳脉冲运行（用单调时钟记录下次启动和结束时间）；新出现的 pid 按当前脉冲状态追加 `SIGSTOP` 或 `SIGCONT`；
 7. **释放**：已消失、变为豁免、变为前台或开始发声的组立即 `SIGCONT` 并移出冻结表；
 8. **前台单核限速**：
    - 读取前台组内所有 pid 的 `ec_task_cpu_time`（`task_info` CPU 时间，经 Mach timebase 换算成纳秒），计算与上一 tick 的增量 `ΔCPU`；
@@ -186,22 +176,14 @@ EcoCore 的目标：
 | CPU 压力 | 每次采样计算 `overall`、`loadNorm = min(1, load1 / ncpu)`，取 `max(overall, 0.65 × overall + 0.35 × loadNorm)`，裁剪到 0–1 | 见 `MetricsSampler.swift` |
 | 音频活动 | CoreAudio 缓存全部输出/输入设备（属性监听自动失效），`DeviceIsRunningSomewhere` 检测输出与麦克风 IO（含非默认设备，失败回退默认设备）；macOS 14.4+ HAL `ProcessObjectList` 同时识别 `IsRunningOutput` 与 `IsRunningInput` | 无需权限 |
 
-## 7. UI 规格（Liquid Glass）
+## 7. UI、本地化与数据可视化规格
 
-遵循 Apple Human Interface Guidelines 2026 的 Liquid Glass 章节、App Icons 与 Motion 规范：
+- **面板**宽 414 pt，使用 SwiftUI 绘制方格纸、手绘电池、核心条和按钮。三档分别绘制招手、嫩芽和睡眠场景。面板可见且未开启「减少动态效果」时，只有 164 × 60 pt 的插画区域以每秒 6 帧更新。
+- **可见性**由承载面板的 NSWindow 的遮挡、移动与屏幕通知驱动。可见时每 2 秒采集完整指标，隐藏时只读电量和功耗。启动、切换模式、切换电源或轮询间隔超过 45 秒时，前 20 秒每 2 秒读取一次，随后在后台改为每 30 秒一次。同一时间只进行一次采样。跨模式的旧结果丢弃，开关面板不清空样本。
+- **功耗对比**从 3 个不同的有效读数起显示算术平均值，最多取最近 10 次。样本间隔小于 1.5 秒时去重。若系统提供功耗计数器，同一计数和瓦数只记一次。持续 10 秒未更新时标明上次读数，超过 90 秒则清空当前样本。关闭基线保留 5 分钟，供电、充电状态或传感器变化时失效。10 个样本不足 3 个不同读数时视为更新过慢。电池充电功率不参与对比。差值也受其他负载影响。
+- **本地化**由 `L10n.swift` 提供简体中文及英语词表。可用 `ECOCORE_LANG` 或 `ecocore.language` 切换。
+- **渲染**在仓库根目录运行 `ECOCORE_LANG=zh ECOCORE_PREVIEW_DIR="$PWD/docs" swift test --filter NotebookTests`，使用独立演示数据生成截图，不会对真实应用执行调度。
 
-- **面板**：原生 `MenuBarExtra(.window)`，宽度 `400 pt`、高度 `473 pt`；背景 `EcoBackdrop` 在 macOS 26+ 为 `Color.clear`（由系统提供 Liquid Glass 面板材质），开启「降低透明度」时改为不透明 `windowBackgroundColor`，macOS 14–15 回退 `NSVisualEffectView(.popover)`。
-- **玻璃只用于功能层**：模式选择胶囊、退出圆形按钮使用 `.glassEffect(.regular.interactive(), in:)` / `.regular.tint(tint).interactive()`；三者由 `GlassEffectContainer(spacing: 8)` 组织；没有自定义渐变底、没有卡片边框、没有玻璃堆叠。数据区是平面内容，用字重、行距与 0.5 pt 细分隔线建立层级。
-- **模式色彩**：关闭灰蓝 `#7F92A6`、能效核心翡翠绿、极致单核琥珀橙，浅/深色分别取 `Color(light:dark:)` 语义值；文字与背景对比度满足正文 ≥ 4.5:1。
-- **字体**：系统字体；数字使用 `.rounded` + `monospacedDigit()` + `contentTransition(.numericText())`，避免每秒刷新时宽度抖动。
-- **动效**：
-  - 模式胶囊的选择态与 tint 使用 `.smooth(duration: 0.35)` / `.snappy(duration: 0.3)` 弹簧过渡；
-  - 头部图标 `contentTransition(.symbolEffect(.replace))`；
-  - 电池环 `AngularGradient` 三段渐变 + 2.5 pt 圆角描边，电量变化用 `.smooth`；
-  - 状态行 `.contentTransition(.opacity)`；
-  - 所有动效在 `accessibilityReduceMotion` 开启时禁用。
-- **核心柱状图**：按 `HardwareProfile` 动态分行（性能核 / 能效核），行高统一、按该行核心数均分宽度；能效核用主题色高亮，性能核在非关闭模式下略降不透明度。
-- **可访问性**：模式按钮、退出按钮、状态行均带标签与帮助提示；应用图标与菜单栏图标不使用仅靠颜色传达的信息。
 - **应用图标**（`Resources/AppIcon.icon`）：
   - `icon.json`：`fill.automatic-gradient = extended-srgb:0.07,0.63,0.46,1.0`，一个 `Foreground` 组，包含 `leaf.svg` 单层（白色叶片 + 圆形核心镂空 + 圆头叶柄，even-odd 规则）；
   - 不画自定义高光、投影、发光、倒角；由 Icon Composer 的 `ictool` 渲染系统 Liquid Glass 遮罩/高光到 1024 px PNG，再 `sips` + `iconutil` 生成 `.icns`；
@@ -212,14 +194,16 @@ EcoCore 的目标：
 
 ### 8.1 测试策略
 
-- `swift test`：**77 个 XCTest**，全部通过：
+- 使用 `swift test` 运行测试。真实优先级测试需要系统允许对测试进程调用 `setpriority`。
+  - `NotebookTests` 覆盖手绘面板和功耗基线，`EnergyPolicyTests` 对比真实子进程关闭、极致、关闭三段 CPU 时间。
   - `BatteryReaderTests`（7 个）：AC / 放电 / 充电解析、`65535` 哨兵、`CurrentCapacity` mAh 回退、无电池机型 `isAvailable`、真实 IOKit 合理性；
   - `CoreThrottleModelTests`（7 个）；`EcoConfigTests`（3 个）；
   - `SensorTests`（7 个）：P/E 索引、多性能簇拆分（含第三能效簇 / Intel 布局）、本机内存总量与 `physicalMemory` 一致、M1 Pro 硬件断言、每核采样、`MetricsSampler` 一致性、内存读取；
   - `ProcessScannerTests`（5 个）：嵌套 `.app` 提取、helper 归组、受保护进程过滤、系统 XPC helper 保护规则、真实扫描包含自身；`CProcTests`（1 个）：`ec_list_pids` 返回 PID 数量而非字节数，扫描覆盖全部进程；
-  - `ModeControllerTests`（15 个，假运行时）：同步 off、已 BG 进程跳过、残留重试、快速切 off、极致冻结/限速/音频精确豁免/会议前台不限速/`neverDemote`、极致单核预算；空闲会议 App 照常降级冻结、活跃通话/麦克风保护、Apple Silicon 后台媒体降级而前台音视频保持正常优先级、Intel 音频产生者与会议 App 不降级、输入法不冻结也不降级、音频切换时释放已有降级、无归因音频全局暂缓并释放优先级、helper 归组的音频保护；
+  - `ModeControllerTests`（17 个，假运行时）：同步 off、已 BG 进程跳过、残留重试、快速切 off、极致冻结/限速/音频精确豁免/会议前台不限速/`neverDemote`、极致单核预算；空闲会议 App 照常降级冻结、活跃通话/麦克风保护、Apple Silicon 后台媒体降级而前台音视频保持正常优先级、Intel 音频产生者与会议 App 不降级、输入法不冻结也不降级、音频切换时释放已有降级、无归因音频全局暂缓并释放优先级、helper 归组的音频保护；
   - `HardwareProfileTests`（8 个）：芯片分级（M1 base/Pro/Max/Ultra、M2 Pro、M3 Max、M4 Pro、M5 base/Max、M7 Ultra、Intel、未知）、各 E 核档位策略、8 GB–128 GB 内存显示、Intel 超线程物理核/逻辑线程区分、单核预算恒为 1、本机 profile 与拓扑一致；
   - `CrashRestoreTests`（8 个）与 `InheritedBackgroundTests`（13 个）：强杀恢复记录（pid + 启动时间）、继承后台状态的子进程识别与恢复、第三方输入法冻结保护、自行进入后台的残留边界；
+  - `LocalizationTests`（5 个）：中英文键表完整、英文值不含中文、语言解析、占位符格式化、本地化硬件摘要；`OptimizationEstimateTests`（6 个）：关闭为 0、E 核负载 × 0.65 W、核数裁剪、音频暂缓 / 无 E 核为 0、AC 无续航增益、35% 实时功耗上限；
   - `LiveRestoreTests`：启动真实子进程并调用真实 `setpriority` / `kill` / `proc_pidinfo` 的集成测试：能效模式全部 `pri 31→4`、极致模式后台进程 `T` 且前台收到 `SIGSTOP`、关闭后全部恢复 `pri 31` 且 0 残留、`shutdown()` 后同样全恢复。为避免机器繁忙时 BG worker 被饿死导致测试不稳定，CPU 时间使用真实读数 + 确定性增量叠加，但所有真实系统调用保留。
 - 真机恢复审计（详见 `AUDIT-REPORT.md`）：点击关闭、电源按钮退出、`SIGTERM`、极致冻结 53 个后台应用后关闭，用独立探针进程核对 `pti_priority` 与 `ps` 状态。
 
@@ -231,11 +215,11 @@ EcoCore 的目标：
 
 ## 9. 构建与发布
 
-- `scripts/build_app.sh [debug|release]`：`swift build --arch arm64 --arch x86_64` 生成通用二进制 → 从 `Resources/Info.plist` 读取版本 → 组装 `.app`（`Info.plist`、`AppIcon.icns`）→ `codesign --force --deep --sign -` → 校验签名 → 打包 `dist/EcoCore-<版本>/`（`EcoCore.app` + `安装说明.txt`）为 `dist/EcoCore-<版本>.zip`。当前版本 **1.2.2 (122)**，产物 `dist/EcoCore-1.2.2.zip`。
+- `scripts/build_app.sh [debug|release]`：`swift build --arch arm64 --arch x86_64` 生成通用二进制 → 从 `Resources/Info.plist` 读取版本 → 组装 `.app`（`Info.plist`、`AppIcon.icns`）→ `codesign --force --deep --sign -` → 校验签名 → 打包 `dist/EcoCore-<版本>/`（`EcoCore.app` + `安装说明.txt`）为 `dist/EcoCore-<版本>.zip`。当前版本 **1.4.1 (141)**，产物 `dist/EcoCore-1.4.1.zip`。
 - `scripts/make-icon.sh`：检测 Xcode 27 的 `ictool` 重渲染 `AppIcon-1024.png`（失败或不存在时保留已提交 PNG）→ 生成 16–1024 全尺寸 iconset → `iconutil -c icns`。
 - `.github/workflows/build.yml`：`macos-latest` runner 上 `swift test` → `./scripts/build_app.sh release` → `codesign --verify` / plist / 通用架构 / 压缩包布局校验（App + 安装说明）→ 上传 `dist/EcoCore-*.zip` artifact。
 - `.gitignore` 排除 `.build/`、`EcoCore.app/`、`dist/`、`.swiftpm/` 等构建产物；提交源码、`AppIcon.icon`、图标 PNG/ICNS、真机截图与文档。
-- 截图流程：真机启动 App → `screencapture` 截取面板区域（`400×473 pt` 按 2× 裁剪为 `800×946`）→ 存入 `docs/screenshot-*.png`。由于 `ImageRenderer` 无法渲染 macOS 26 的 Liquid Glass 控件，已移除离屏截图工具，所有 `docs/` 截图均为真机运行结果。
+- 当前手绘预览由 `NotebookTests` 使用 SwiftUI `ImageRenderer` 和演示数据生成。中文预览位于 `docs/notebook-*`，英文预览位于 `docs/en/notebook-*`。旧版实机截图保留在 `docs/screenshot-*.png`。
 
 ## 10. 已知边界与后续方向
 

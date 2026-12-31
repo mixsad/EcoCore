@@ -53,14 +53,17 @@ public final class MetricsSampler: @unchecked Sendable {
         self.hardware = hardware ?? HardwareProfile.current(topology: topology)
     }
 
+    /// Both paths use the same meter, including SMC-only desktop Macs.
+    static func samplePower() -> BatterySnapshot {
+        if let battery = BatteryReader.read() { return battery }
+        var desktop = BatterySnapshot.unknown
+        desktop.powerWatts = BatteryReader.systemPowerWatts()
+        return desktop
+    }
+
     public func sample() -> SystemMetrics {
         let now = Date()
-        var battery = BatteryReader.read() ?? BatterySnapshot.unknown
-        // Desktops (Mac mini / Studio / Pro / iMac) have no AppleSmartBattery; still read
-        // whole-system power from AppleSMC when available so the power metric stays live.
-        if battery.powerWatts == nil, let watts = BatteryReader.systemPowerWatts() {
-            battery.powerWatts = watts
-        }
+        let battery = Self.samplePower()
         let memory = MemoryReader.read() ?? MemorySnapshot.zero
         let cpu = cpuReader.sample(topology: topology)
         let load = Sysctl.loadAverages().one

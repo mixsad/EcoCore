@@ -788,3 +788,50 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertTrue(world.demotedPids.isEmpty)
     }
 }
+extension ModeControllerTests {
+    func testPriorityDeniedIsReportedAndRetriesBackOff() {
+        let world = FakeWorld()
+        let path = "/Applications/Background.app"
+        let entry = makeEntry(pid: 200, name: "Background", bundlePath: path, bundleID: "test.bg")
+        world.configure(entries: [entry], groups: [], frontmost: nil, alive: [200])
+        var runtime = world.makeRuntime()
+        let calls = Counter()
+        runtime.setBackground = { _, _ in calls.add(); return false }
+        let engine = ModeController(runtime: runtime, config: EcoConfig(), strategy: fastStrategy())
+        defer { engine.shutdown() }
+        engine.setMode(.efficiency)
+        XCTAssertTrue(waitUntil { engine.status.failedDemotionCount == 1 })
+        XCTAssertEqual(engine.status.managedProcessCount, 0)
+        let previous = engine.status.lastUpdated
+        world.advance(ms: 2000)
+        engine.refreshNow()
+        XCTAssertTrue(waitUntil { engine.status.lastUpdated > previous })
+        XCTAssertEqual(calls.value, 1)
+        world.advance(ms: 30_000)
+        engine.refreshNow()
+        XCTAssertTrue(waitUntil { calls.value == 2 })
+        engine.setMode(.off)
+        XCTAssertEqual(calls.value, 2)
+        XCTAssertEqual(engine.status.failedDemotionCount, 0)
+    }
+
+    func testLostPriorityIsReappliedAndFailedStopIsNotCounted() {
+        let world = FakeWorld()
+        let path = "/Applications/Background.app"
+        let entry = makeEntry(pid: 201, name: "Background", bundlePath: path, bundleID: "test.bg")
+        let group = makeGroup(path, id: "test.bg", name: "Background", pids: [201])
+        world.configure(entries: [entry], groups: [group], frontmost: nil, alive: [201])
+        var runtime = world.makeRuntime()
+        runtime.deliverSignal = { _, _ in false }
+        let engine = ModeController(runtime: runtime, config: EcoConfig(), strategy: fastStrategy())
+        defer { engine.shutdown() }
+        engine.setMode(.extreme)
+        XCTAssertTrue(waitUntil { engine.status.managedProcessCount == 1 })
+        XCTAssertEqual(engine.status.frozenGroupCount, 0)
+        _ = world.recordDemote(201, false)
+        engine.refreshNow()
+        XCTAssertTrue(waitUntil { world.demotedPids == [201] })
+        engine.setMode(.off)
+        XCTAssertTrue(world.demotedPids.isEmpty)
+    }
+}

@@ -377,6 +377,10 @@ for cycle in 0..<options.cycles {
     for mode in order {
         // 1. Interleaved baseline: same machine, no benchmark workers.
         let base = readPowerSamples(seconds: options.baselineSeconds, interval: options.sampleInterval)
+        guard base.samples.count >= 2, Set(base.samples).count >= 2 else {
+            fputs("error: missing or stale baseline power readings. No report generated.\n", stderr)
+            exit(3)
+        }
         let baselineMedian = median(base.samples)
         let baselineSegment = BaselineSegment(
             cycle: cycle,
@@ -391,12 +395,13 @@ for cycle in 0..<options.cycles {
         let workers = try spawnWorkers(options: options)
         defer { killWorkers(workers) }
 
+        let originalPriorities = workers.allPids.map { readPriority($0) ?? -1 }
         var controller: ModeController?
         if let ecoMode = mode.ecoMode {
             let c = ModeController(
                 runtime: makeRuntime(workers: workers),
                 config: EcoConfig(),
-                tickInterval: 0.05,
+                tickInterval: 0.1,
                 strategy: strategy
             )
             controller = c
@@ -404,13 +409,14 @@ for cycle in 0..<options.cycles {
             let deadline = Date().addingTimeInterval(4.0)
             while Date() < deadline {
                 let status = c.status
-                if status.mode == ecoMode && status.managedProcessCount == workers.all.count { break }
+                if status.mode == ecoMode && (status.managedProcessCount == workers.all.count || status.failedDemotionCount > 0) { break }
                 Thread.sleep(forTimeInterval: 0.03)
             }
             let applied = c.status
-            if applied.mode != ecoMode {
-                fputs("error: mode \(mode.rawValue) did not apply in time\n", stderr)
-                c.setMode(.off); c.shutdown()
+            if applied.mode != ecoMode || applied.managedProcessCount != workers.all.count {
+                fputs("error: mode \(mode.rawValue) could not manage every worker\n", stderr)
+                c.shutdown()
+                killWorkers(workers)
                 exit(2)
             }
         }
@@ -459,7 +465,12 @@ for cycle in 0..<options.cycles {
             c.shutdown()
         }
         let priorities = workers.allPids.map { readPriority($0) ?? -1 }
-        if priorities.contains(where: { $0 != 31 }) {
+        guard samples.count >= 3, Set(samples).count >= 3 else {
+            killWorkers(workers)
+            fputs("error: missing or stale load power readings. No report generated.\n", stderr)
+            exit(3)
+        }
+        if priorities != originalPriorities || priorities.contains(-1) {
             restoreClean = false
         }
 
@@ -582,19 +593,19 @@ let batteryMeta = BatteryMeta(
     powerWatts: initialBattery.powerWatts.map { codeSign($0, 1) }
 )
 let report = Report(
-    tool: "eco-bench 1.2.2",
+    tool: "eco-bench 1.4.1",
     timestamp: formatter.string(from: Date()),
     hostname: Host.current().localizedName ?? "Mac",
     hardware: hardwareMeta,
     battery: batteryMeta,
     methodology: [
-        "power": "BatteryReader (AppleSmartBattery → PowerTelemetryData.SystemPowerIn on AC; BatteryPower on battery), sampled at 2 Hz; 0.5 s cadence.",
-        "protocol": "Before every workload segment, a worker-free baseline segment of the same duration is measured on the same machine; workload power is the median of samples after warmup; every segment is preceded by its own interleaved baseline.",
+        "power": "BatteryReader (SMC PSTR when available, otherwise battery or adapter telemetry), sampled at 2 Hz; 0.5 s cadence.",
+        "protocol": "Before every workload segment, a worker-free baseline segment is measured on the same machine; workload power is the median of samples after warmup; every segment is preceded by its own interleaved baseline.",
         "workload": "\(options.frontWorkers) /usr/bin/yes workers in a foreground app group + \(options.backgroundWorkers) /usr/bin/yes workers in a background app group. Default: all at normal priority. Efficiency: all at PRIO_DARWIN_BG. Extreme: all at PRIO_DARWIN_BG, background group frozen with the real heartbeat pulse, foreground group throttled by the real one-core token bucket.",
         "isolation": "The real EcoCore engine is applied only to the benchmark child processes through its injection seams. No other process on the machine is touched.",
         "runtime": "Estimated runtime = usable full-charge energy (fullChargeCapacity × voltage) ÷ median whole-system power; relative gains compare modes under the same measured ambient load.",
         "limitations": "AC input power is used as the load power proxy (slightly conservative: it includes adapter conversion loss). Display, battery discharge curve, thermal throttling over long sessions and changes in the Mac's ambient workload are not modelled; absolute runtime will differ when background activity changes.",
-        "restore": "Every segment switches the engine to off synchronously and records whether all workers returned to priority 31 with zero residual processes."
+        "restore": "Every segment switches the engine to off synchronously and records whether all workers returned to their original priorities with zero residual processes."
     ],
     options: [
         "backgroundWorkers": options.backgroundWorkers,
